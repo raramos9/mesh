@@ -47,6 +47,16 @@ Resources:
       MultiAZ: false
       VPCSecurityGroups: [!GetAtt DatabaseSecurityGroup.GroupId]
 
+  WorkerDatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: mesh_worker Postgres login, limited to claiming and finishing trials
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "mesh_worker"}'
+        GenerateStringKey: password
+        ExcludePunctuation: true
+        PasswordLength: 32
+
   Videos:
     Type: AWS::S3::Bucket
     Properties:
@@ -88,7 +98,7 @@ Resources:
                 Resource: !Sub "${Videos.Arn}/*"
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: !GetAtt Database.MasterUserSecret.SecretArn
+                Resource: !Ref WorkerDatabaseSecret
 
   WorkerProfile:
     Type: AWS::IAM::InstanceProfile
@@ -100,6 +110,8 @@ Outputs:
     Value: !GetAtt Database.Endpoint.Address
   DatabaseSecretArn:
     Value: !GetAtt Database.MasterUserSecret.SecretArn
+  WorkerDatabaseSecretArn:
+    Value: !Ref WorkerDatabaseSecret
   VideoBucket:
     Value: !Ref Videos
   ImageRepository:

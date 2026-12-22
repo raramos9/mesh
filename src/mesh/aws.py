@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import quote
 
 import boto3
@@ -12,13 +13,15 @@ STACK = "mesh"
 INSTANCE_TYPE = "c7g.xlarge"
 AMI_PARAMETER = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
 MAX_MACHINES = 8
-MAX_MINUTES = 90
+MAX_MINUTES = 150
+RDS_CA = Path(__file__).with_name("rds-ca.pem")
 
 
 @dataclass(frozen=True)
 class Stack:
     database_host: str
     database_secret_arn: str
+    worker_database_secret_arn: str
     video_bucket: str
     image_repository: str
     worker_profile_arn: str
@@ -32,6 +35,7 @@ def stack() -> Stack:
     return Stack(
         database_host=by_key["DatabaseHost"],
         database_secret_arn=by_key["DatabaseSecretArn"],
+        worker_database_secret_arn=by_key["WorkerDatabaseSecretArn"],
         video_bucket=by_key["VideoBucket"],
         image_repository=by_key["ImageRepository"],
         worker_profile_arn=by_key["WorkerProfileArn"],
@@ -39,10 +43,18 @@ def stack() -> Stack:
     )
 
 
-def database_url(host: str, secret_arn: str) -> str:
+def credentials(secret_arn: str) -> tuple[str, str]:
     secret = boto3.client("secretsmanager", region_name=REGION).get_secret_value(SecretId=secret_arn)
     creds = json.loads(secret["SecretString"])
-    return f"postgresql://{quote(creds['username'])}:{quote(creds['password'], safe='')}@{host}:5432/mesh?sslmode=require"
+    return creds["username"], creds["password"]
+
+
+def database_url(host: str, secret_arn: str) -> str:
+    user, password = credentials(secret_arn)
+    return (
+        f"postgresql://{quote(user)}:{quote(password, safe='')}@{host}:5432/mesh"
+        f"?sslmode=verify-full&sslrootcert={RDS_CA}"
+    )
 
 
 def resolve_database_url() -> str:
@@ -52,6 +64,12 @@ def resolve_database_url() -> str:
         return database_url(os.environ["MESH_DB_HOST"], os.environ["MESH_DB_SECRET_ARN"])
     s = stack()
     return database_url(s.database_host, s.database_secret_arn)
+
+
+def worker_password() -> str | None:
+    if os.environ.get("MESH_DB"):
+        return None
+    return credentials(stack().worker_database_secret_arn)[1]
 
 
 def latest_image(s: Stack) -> str:
@@ -64,6 +82,7 @@ def latest_image(s: Stack) -> str:
 
 def user_data(s: Stack, image: str, run_id: str, procs: int, threads: int) -> str:
     registry = s.image_repository.split("/", 1)[0]
+    thread_env = f"-e LP_NUM_THREADS={threads} -e OMP_NUM_THREADS={threads} " if threads else ""
     return f"""#!/bin/bash
 shutdown -h +{MAX_MINUTES}
 dnf install -y docker
@@ -71,8 +90,8 @@ systemctl start docker
 aws ecr get-login-password --region {REGION} | docker login --username AWS --password-stdin {registry}
 docker pull {image}
 docker run --rm --network host \\
-  -e AWS_DEFAULT_REGION={REGION} -e MESH_IMAGE={image} \\
-  -e MESH_DB_HOST={s.database_host} -e MESH_DB_SECRET_ARN={s.database_secret_arn} \\
+  -e AWS_DEFAULT_REGION={REGION} -e MESH_IMAGE={image} {thread_env}\\
+  -e MESH_DB_HOST={s.database_host} -e MESH_DB_SECRET_ARN={s.worker_database_secret_arn} \\
   {image} worker --run-id {run_id} --procs {procs} --threads {threads} --bucket {s.video_bucket} \\
   > /var/log/mesh-worker.log 2>&1
 shutdown -h now

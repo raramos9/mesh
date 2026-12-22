@@ -49,7 +49,7 @@ def compare(args: argparse.Namespace) -> None:
     if args.trials:
         run = dataclasses.replace(run, seed_count=args.trials)
     conn = queue.connect(aws.resolve_database_url())
-    queue.init(conn)
+    queue.init(conn, aws.worker_password())
     total = queue.expand(conn, args.run_id, run)
     print(f"{args.run_id}: {total} trials queued")
     if args.machines:

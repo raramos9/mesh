@@ -4,6 +4,7 @@ import json
 from dataclasses import asdict, dataclass
 
 import psycopg
+from psycopg import sql
 
 from mesh.config import RunConfig, Variant
 from mesh.trial import TrialKey, TrialRecord
@@ -44,8 +45,18 @@ def connect(url: str) -> psycopg.Connection:
     return psycopg.connect(url, autocommit=True)
 
 
-def init(conn: psycopg.Connection) -> None:
+def init(conn: psycopg.Connection, worker_password: str | None = None) -> None:
     conn.execute(SCHEMA)
+    if worker_password is None:
+        return
+    with conn.transaction():
+        exists = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = 'mesh_worker'").fetchone()
+        verb = "ALTER" if exists else "CREATE"
+        conn.execute(
+            sql.SQL("{} ROLE mesh_worker LOGIN PASSWORD {}").format(sql.SQL(verb), sql.Literal(worker_password))
+        )
+        conn.execute("GRANT SELECT ON runs TO mesh_worker")
+        conn.execute("GRANT SELECT, UPDATE ON trials TO mesh_worker")
 
 
 def expand(conn: psycopg.Connection, run_id: str, run: RunConfig) -> int:
