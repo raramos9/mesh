@@ -97,6 +97,22 @@ def verify(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def report(args: argparse.Namespace) -> None:
+    from mesh import aws, queue
+    from mesh import report as reporting
+
+    try:
+        result = reporting.build(queue.connect(aws.resolve_database_url()), args.run_id)
+    except reporting.Refused as refusal:
+        raise SystemExit(f"report refused: {refusal}")
+    for line in result.lines():
+        print(line)
+    path = args.out / args.run_id / "report.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(result.to_json())
+    print(f"wrote {path}")
+
+
 def status(args: argparse.Namespace) -> None:
     from mesh import aws, queue
 
@@ -144,6 +160,11 @@ def main() -> None:
     p = sub.add_parser("verify", help="check that every trial of a run ended with exactly one kept result")
     p.add_argument("--run-id", required=True)
     p.set_defaults(func=verify)
+
+    p = sub.add_parser("report", help="compare the two variants of a verified run")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--out", type=Path, default=Path("out"))
+    p.set_defaults(func=report)
 
     p = sub.add_parser("status", help="count a run's trials by state and outcome")
     p.add_argument("--run-id", required=True)

@@ -94,3 +94,16 @@ def test_system_errors_retry_then_stop_at_three(run_id):
     ).fetchone()
     assert (state, outcome, attempts) == ("error", "system_error", 3)
     assert queue.claim(conn, run_id, "w", 60).key != seen[0]
+
+
+def test_a_run_can_grow_but_not_change_or_shrink(run_id):
+    conn = queue.connect(DB)
+    run = queue.load_run(conn, run_id)
+    grown = type(run)(**{**run.__dict__, "seed_count": 30})
+    assert queue.expand(conn, run_id, grown) == 60
+    assert queue.load_run(conn, run_id).seed_count == 30
+    assert queue.verify(conn, run_id).expected == 60
+    with pytest.raises(ValueError, match="grow, not shrink"):
+        queue.expand(conn, run_id, run)
+    with pytest.raises(ValueError, match="different task"):
+        queue.expand(conn, run_id, type(run)(**{**grown.__dict__, "episode_steps": 10}))

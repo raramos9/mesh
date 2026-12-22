@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 from dataclasses import asdict, dataclass
 
@@ -61,10 +62,16 @@ def init(conn: psycopg.Connection, worker_password: str | None = None) -> None:
 
 def expand(conn: psycopg.Connection, run_id: str, run: RunConfig) -> int:
     with conn.transaction():
-        conn.execute(
-            "INSERT INTO runs (run_id, config) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-            (run_id, json.dumps(asdict(run))),
-        )
+        stored = conn.execute("SELECT config FROM runs WHERE run_id = %s FOR UPDATE", (run_id,)).fetchone()
+        if stored is None:
+            conn.execute("INSERT INTO runs (run_id, config) VALUES (%s, %s)", (run_id, json.dumps(asdict(run))))
+        else:
+            existing = _parse_run(stored[0])
+            if dataclasses.replace(existing, seed_count=run.seed_count) != run:
+                raise ValueError(f"run {run_id} exists with a different task, variants or first seed")
+            if run.seed_count < existing.seed_count:
+                raise ValueError(f"run {run_id} already has {existing.seed_count} seeds; a run can grow, not shrink")
+            conn.execute("UPDATE runs SET config = %s WHERE run_id = %s", (json.dumps(asdict(run)), run_id))
         cur = conn.cursor()
         cur.executemany(
             "INSERT INTO trials (run_id, variant, seed) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
@@ -73,10 +80,12 @@ def expand(conn: psycopg.Connection, run_id: str, run: RunConfig) -> int:
     return conn.execute("SELECT count(*) FROM trials WHERE run_id = %s", (run_id,)).fetchone()[0]
 
 
+def _parse_run(raw: dict) -> RunConfig:
+    return RunConfig(**{**raw, "variants": {name: Variant(**v) for name, v in raw["variants"].items()}})
+
+
 def load_run(conn: psycopg.Connection, run_id: str) -> RunConfig:
-    raw = conn.execute("SELECT config FROM runs WHERE run_id = %s", (run_id,)).fetchone()[0]
-    raw["variants"] = {name: Variant(**v) for name, v in raw["variants"].items()}
-    return RunConfig(**raw)
+    return _parse_run(conn.execute("SELECT config FROM runs WHERE run_id = %s", (run_id,)).fetchone()[0])
 
 
 def claim(conn: psycopg.Connection, run_id: str, worker: str, lease_s: int) -> Lease | None:
