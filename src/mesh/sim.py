@@ -25,10 +25,12 @@ def cpu_model() -> str:
         return subprocess.run(
             ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, check=True
         ).stdout.strip()
-    for line in Path("/proc/cpuinfo").read_text().splitlines():
-        if line.startswith("model name"):
-            return line.split(":", 1)[1].strip()
-    return platform.processor() or "unknown"
+    fields = dict(
+        (k.strip(), v.strip()) for k, _, v in (line.partition(":") for line in Path("/proc/cpuinfo").read_text().splitlines())
+    )
+    if "model name" in fields:
+        return fields["model name"]
+    return f"arm implementer {fields.get('CPU implementer', '?')} part {fields.get('CPU part', '?')}"
 
 
 class Sim:

@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+
+import psycopg
+
+from mesh.config import RunConfig, Variant
+from mesh.trial import TrialKey, TrialRecord
+
+MAX_ATTEMPTS = 3
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id text PRIMARY KEY,
+    config jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS trials (
+    run_id text NOT NULL REFERENCES runs,
+    variant text NOT NULL,
+    seed int NOT NULL,
+    state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'leased', 'recorded', 'error')),
+    lease_owner text,
+    lease_expires_at timestamptz,
+    attempts int NOT NULL DEFAULT 0,
+    outcome text CHECK (outcome IN ('success', 'failure', 'system_error')),
+    record jsonb,
+    last_error text,
+    recorded_at timestamptz,
+    finished_by text,
+    PRIMARY KEY (run_id, variant, seed)
+);
+"""
+
+
+@dataclass(frozen=True)
+class Lease:
+    key: TrialKey
+    attempt: int
+
+
+def connect(url: str) -> psycopg.Connection:
+    return psycopg.connect(url, autocommit=True)
+
+
+def init(conn: psycopg.Connection) -> None:
+    conn.execute(SCHEMA)
+
+
+def expand(conn: psycopg.Connection, run_id: str, run: RunConfig) -> int:
+    with conn.transaction():
+        conn.execute(
+            "INSERT INTO runs (run_id, config) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            (run_id, json.dumps(asdict(run))),
+        )
+        cur = conn.cursor()
+        cur.executemany(
+            "INSERT INTO trials (run_id, variant, seed) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+            [(run_id, variant, seed) for seed in run.seeds for variant in sorted(run.variants)],
+        )
+    return conn.execute("SELECT count(*) FROM trials WHERE run_id = %s", (run_id,)).fetchone()[0]
+
+
+def load_run(conn: psycopg.Connection, run_id: str) -> RunConfig:
+    raw = conn.execute("SELECT config FROM runs WHERE run_id = %s", (run_id,)).fetchone()[0]
+    raw["variants"] = {name: Variant(**v) for name, v in raw["variants"].items()}
+    return RunConfig(**raw)
+
+
+def claim(conn: psycopg.Connection, run_id: str, worker: str, lease_s: int) -> Lease | None:
+    with conn.transaction():
+        conn.execute(
+            """UPDATE trials SET state = 'error', lease_owner = NULL, outcome = 'system_error',
+                   last_error = coalesce(last_error, 'lease expired')
+               WHERE run_id = %s AND state = 'leased' AND lease_expires_at < now() AND attempts >= %s""",
+            (run_id, MAX_ATTEMPTS),
+        )
+        row = conn.execute(
+            """WITH pick AS (
+                   SELECT variant, seed FROM trials
+                   WHERE run_id = %(r)s AND attempts < %(m)s
+                     AND (state = 'queued' OR (state = 'leased' AND lease_expires_at < now()))
+                   ORDER BY seed, variant LIMIT 1 FOR UPDATE SKIP LOCKED)
+               UPDATE trials t SET state = 'leased', lease_owner = %(w)s, attempts = t.attempts + 1,
+                   lease_expires_at = now() + make_interval(secs => %(s)s)
+               FROM pick
+               WHERE t.run_id = %(r)s AND t.variant = pick.variant AND t.seed = pick.seed
+               RETURNING t.variant, t.seed, t.attempts""",
+            {"w": worker, "s": lease_s, "r": run_id, "m": MAX_ATTEMPTS},
+        ).fetchone()
+    if row is None:
+        return None
+    return Lease(TrialKey(run_id, row[0], row[1]), row[2])
+
+
+def renew(conn: psycopg.Connection, key: TrialKey, worker: str, lease_s: int) -> bool:
+    cur = conn.execute(
+        """UPDATE trials SET lease_expires_at = now() + make_interval(secs => %s)
+           WHERE run_id = %s AND variant = %s AND seed = %s AND state = 'leased' AND lease_owner = %s""",
+        (lease_s, key.run_id, key.variant, key.seed, worker),
+    )
+    return cur.rowcount == 1
+
+
+def finish(conn: psycopg.Connection, record: TrialRecord, worker: str) -> bool:
+    key = record.key
+    cur = conn.execute(
+        """UPDATE trials SET state = 'recorded', outcome = %s, record = %s, lease_owner = NULL,
+               lease_expires_at = NULL, recorded_at = now(), finished_by = lease_owner
+           WHERE run_id = %s AND variant = %s AND seed = %s AND state = 'leased' AND lease_owner = %s""",
+        (record.outcome.value, record.to_json(), key.run_id, key.variant, key.seed, worker),
+    )
+    return cur.rowcount == 1
+
+
+def fail(conn: psycopg.Connection, key: TrialKey, worker: str, error: str) -> bool:
+    cur = conn.execute(
+        """UPDATE trials SET last_error = %s, lease_owner = NULL, lease_expires_at = NULL,
+               state = CASE WHEN attempts >= %s THEN 'error' ELSE 'queued' END,
+               outcome = CASE WHEN attempts >= %s THEN 'system_error' END
+           WHERE run_id = %s AND variant = %s AND seed = %s AND state = 'leased' AND lease_owner = %s""",
+        (error, MAX_ATTEMPTS, MAX_ATTEMPTS, key.run_id, key.variant, key.seed, worker),
+    )
+    return cur.rowcount == 1
+
+
+def remaining(conn: psycopg.Connection, run_id: str) -> int:
+    return conn.execute(
+        "SELECT count(*) FROM trials WHERE run_id = %s AND state IN ('queued', 'leased')", (run_id,)
+    ).fetchone()[0]
+
+
+def status(conn: psycopg.Connection, run_id: str) -> list[tuple[str, str | None, int]]:
+    return conn.execute(
+        """SELECT state, outcome, count(*) FROM trials WHERE run_id = %s
+           GROUP BY state, outcome ORDER BY state, outcome""",
+        (run_id,),
+    ).fetchall()

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import logging
+import multiprocessing
 import time
 import traceback
 from pathlib import Path
@@ -39,6 +42,57 @@ def trial(args: argparse.Namespace) -> None:
         )
 
 
+def compare(args: argparse.Namespace) -> None:
+    from mesh import aws, queue
+
+    run = config.load(args.config)
+    if args.trials:
+        run = dataclasses.replace(run, seed_count=args.trials)
+    conn = queue.connect(aws.resolve_database_url())
+    queue.init(conn)
+    total = queue.expand(conn, args.run_id, run)
+    print(f"{args.run_id}: {total} trials queued")
+    if args.machines:
+        launch(args)
+
+
+def launch(args: argparse.Namespace) -> None:
+    from mesh import aws
+
+    ids = aws.launch(args.run_id, args.machines, args.procs, args.threads)
+    print(f"launched {len(ids)} {aws.INSTANCE_TYPE} Spot machines: {' '.join(ids)}")
+
+
+def run_worker(db_url: str, args: argparse.Namespace) -> None:
+    from mesh.worker import work
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(processName)s %(message)s")
+    work(db_url, args.run_id, out=args.out, bucket=args.bucket, video=not args.no_video, threads=args.threads)
+
+
+def worker(args: argparse.Namespace) -> None:
+    from mesh import aws
+
+    db_url = aws.resolve_database_url()
+    if args.procs == 1:
+        run_worker(db_url, args)
+        return
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=run_worker, args=(db_url, args)) for _ in range(args.procs)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join()
+
+
+def status(args: argparse.Namespace) -> None:
+    from mesh import aws, queue
+
+    conn = queue.connect(aws.resolve_database_url())
+    for state, outcome, count in queue.status(conn, args.run_id):
+        print(f"{state:<9} {outcome or '':<13} {count}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="mesh")
     sub = parser.add_subparsers(required=True)
@@ -51,6 +105,35 @@ def main() -> None:
     p.add_argument("--out", type=Path, default=Path("out"))
     p.add_argument("--no-video", action="store_true")
     p.set_defaults(func=trial)
+
+    p = sub.add_parser("compare", help="queue a run's trials and launch workers")
+    p.add_argument("config", type=Path)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--trials", type=int, help="seeds per variant, overriding the config")
+    p.add_argument("--machines", type=int, default=0)
+    p.add_argument("--procs", type=int, default=1, help="worker processes per machine")
+    p.add_argument("--threads", type=int, default=0, help="torch threads per process (0 keeps the default)")
+    p.set_defaults(func=compare)
+
+    p = sub.add_parser("launch", help="start more Spot machines for a queued run")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--machines", type=int, required=True)
+    p.add_argument("--procs", type=int, default=1)
+    p.add_argument("--threads", type=int, default=0)
+    p.set_defaults(func=launch)
+
+    p = sub.add_parser("worker", help="claim and run trials until the run is finished")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--procs", type=int, default=1)
+    p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--out", type=Path, default=Path("out"))
+    p.add_argument("--bucket")
+    p.add_argument("--no-video", action="store_true")
+    p.set_defaults(func=worker)
+
+    p = sub.add_parser("status", help="count a run's trials by state and outcome")
+    p.add_argument("--run-id", required=True)
+    p.set_defaults(func=status)
 
     args = parser.parse_args()
     args.func(args)

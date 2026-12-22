@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from urllib.parse import quote
+
+import boto3
+
+REGION = "us-east-1"
+STACK = "mesh"
+INSTANCE_TYPE = "c7g.xlarge"
+AMI_PARAMETER = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+MAX_MACHINES = 8
+MAX_MINUTES = 90
+
+
+@dataclass(frozen=True)
+class Stack:
+    database_host: str
+    database_secret_arn: str
+    video_bucket: str
+    image_repository: str
+    worker_profile_arn: str
+    worker_security_group_id: str
+
+
+def stack() -> Stack:
+    cf = boto3.client("cloudformation", region_name=REGION)
+    outputs = cf.describe_stacks(StackName=STACK)["Stacks"][0]["Outputs"]
+    by_key = {o["OutputKey"]: o["OutputValue"] for o in outputs}
+    return Stack(
+        database_host=by_key["DatabaseHost"],
+        database_secret_arn=by_key["DatabaseSecretArn"],
+        video_bucket=by_key["VideoBucket"],
+        image_repository=by_key["ImageRepository"],
+        worker_profile_arn=by_key["WorkerProfileArn"],
+        worker_security_group_id=by_key["WorkerSecurityGroupId"],
+    )
+
+
+def database_url(host: str, secret_arn: str) -> str:
+    secret = boto3.client("secretsmanager", region_name=REGION).get_secret_value(SecretId=secret_arn)
+    creds = json.loads(secret["SecretString"])
+    return f"postgresql://{quote(creds['username'])}:{quote(creds['password'], safe='')}@{host}:5432/mesh?sslmode=require"
+
+
+def resolve_database_url() -> str:
+    if url := os.environ.get("MESH_DB"):
+        return url
+    if os.environ.get("MESH_DB_SECRET_ARN"):
+        return database_url(os.environ["MESH_DB_HOST"], os.environ["MESH_DB_SECRET_ARN"])
+    s = stack()
+    return database_url(s.database_host, s.database_secret_arn)
+
+
+def latest_image(s: Stack) -> str:
+    ecr = boto3.client("ecr", region_name=REGION)
+    name = s.image_repository.split("/", 1)[1]
+    images = ecr.describe_images(repositoryName=name, filter={"tagStatus": "TAGGED"})["imageDetails"]
+    newest = max(images, key=lambda i: i["imagePushedAt"])
+    return f"{s.image_repository}@{newest['imageDigest']}"
+
+
+def user_data(s: Stack, image: str, run_id: str, procs: int, threads: int) -> str:
+    registry = s.image_repository.split("/", 1)[0]
+    return f"""#!/bin/bash
+shutdown -h +{MAX_MINUTES}
+dnf install -y docker
+systemctl start docker
+aws ecr get-login-password --region {REGION} | docker login --username AWS --password-stdin {registry}
+docker pull {image}
+docker run --rm --network host \\
+  -e AWS_DEFAULT_REGION={REGION} -e MESH_IMAGE={image} \\
+  -e MESH_DB_HOST={s.database_host} -e MESH_DB_SECRET_ARN={s.database_secret_arn} \\
+  {image} worker --run-id {run_id} --procs {procs} --threads {threads} --bucket {s.video_bucket} \\
+  > /var/log/mesh-worker.log 2>&1
+shutdown -h now
+"""
+
+
+def launch(run_id: str, machines: int, procs: int, threads: int) -> list[str]:
+    if not 1 <= machines <= MAX_MACHINES:
+        raise ValueError(f"machines must be between 1 and {MAX_MACHINES}")
+    s = stack()
+    image = latest_image(s)
+    ami = boto3.client("ssm", region_name=REGION).get_parameter(Name=AMI_PARAMETER)["Parameter"]["Value"]
+    ec2 = boto3.client("ec2", region_name=REGION)
+    reply = ec2.run_instances(
+        ImageId=ami,
+        InstanceType=INSTANCE_TYPE,
+        MinCount=machines,
+        MaxCount=machines,
+        IamInstanceProfile={"Arn": s.worker_profile_arn},
+        SecurityGroupIds=[s.worker_security_group_id],
+        UserData=user_data(s, image, run_id, procs, threads),
+        InstanceInitiatedShutdownBehavior="terminate",
+        InstanceMarketOptions={
+            "MarketType": "spot",
+            "SpotOptions": {"SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"},
+        },
+        MetadataOptions={"HttpTokens": "required", "HttpPutResponseHopLimit": 2},
+        TagSpecifications=[
+            {"ResourceType": "instance", "Tags": [{"Key": "mesh-run", "Value": run_id}, {"Key": "Name", "Value": f"mesh-{run_id}"}]}
+        ],
+    )
+    return [i["InstanceId"] for i in reply["Instances"]]
+
+
+def instances(run_id: str) -> list[dict]:
+    ec2 = boto3.client("ec2", region_name=REGION)
+    pages = ec2.get_paginator("describe_instances").paginate(
+        Filters=[{"Name": "tag:mesh-run", "Values": [run_id]}]
+    )
+    return [i for page in pages for r in page["Reservations"] for i in r["Instances"]]
