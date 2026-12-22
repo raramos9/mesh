@@ -67,15 +67,10 @@ def work(
     out: Path = Path("out"),
     bucket: str | None = None,
     video: bool = True,
-    threads: int | None = None,
     idle_s: float = 5,
 ) -> int:
     from mesh.sim import Sim
 
-    if threads:
-        import torch
-
-        torch.set_num_threads(threads)
     worker = f"{socket.gethostname()}-{os.getpid()}"
     conn, beat_conn = queue.connect(db_url), queue.connect(db_url)
     run = queue.load_run(conn, run_id)

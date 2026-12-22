@@ -35,6 +35,7 @@ def cpu_model() -> str:
 
 class Sim:
     def __init__(self, run: RunConfig, variant_name: str):
+        torch.set_num_threads(1)
         variant = run.variants[variant_name]
         revision = HfApi().model_info(variant.checkpoint, revision=variant.revision).sha
         self.provenance = Provenance(

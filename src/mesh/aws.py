@@ -80,9 +80,8 @@ def latest_image(s: Stack) -> str:
     return f"{s.image_repository}@{newest['imageDigest']}"
 
 
-def user_data(s: Stack, image: str, run_id: str, procs: int, threads: int) -> str:
+def user_data(s: Stack, image: str, run_id: str, procs: int) -> str:
     registry = s.image_repository.split("/", 1)[0]
-    thread_env = f"-e LP_NUM_THREADS={threads} -e OMP_NUM_THREADS={threads} " if threads else ""
     return f"""#!/bin/bash
 shutdown -h +{MAX_MINUTES}
 dnf install -y docker
@@ -90,15 +89,15 @@ systemctl start docker
 aws ecr get-login-password --region {REGION} | docker login --username AWS --password-stdin {registry}
 docker pull {image}
 docker run --rm --network host \\
-  -e AWS_DEFAULT_REGION={REGION} -e MESH_IMAGE={image} {thread_env}\\
+  -e AWS_DEFAULT_REGION={REGION} -e MESH_IMAGE={image} -e LP_NUM_THREADS=1 \\
   -e MESH_DB_HOST={s.database_host} -e MESH_DB_SECRET_ARN={s.worker_database_secret_arn} \\
-  {image} worker --run-id {run_id} --procs {procs} --threads {threads} --bucket {s.video_bucket} \\
+  {image} worker --run-id {run_id} --procs {procs} --bucket {s.video_bucket} \\
   > /var/log/mesh-worker.log 2>&1
 shutdown -h now
 """
 
 
-def launch(run_id: str, machines: int, procs: int, threads: int) -> list[str]:
+def launch(run_id: str, machines: int, procs: int) -> list[str]:
     if not 1 <= machines <= MAX_MACHINES:
         raise ValueError(f"machines must be between 1 and {MAX_MACHINES}")
     s = stack()
@@ -112,7 +111,7 @@ def launch(run_id: str, machines: int, procs: int, threads: int) -> list[str]:
         MaxCount=machines,
         IamInstanceProfile={"Arn": s.worker_profile_arn},
         SecurityGroupIds=[s.worker_security_group_id],
-        UserData=user_data(s, image, run_id, procs, threads),
+        UserData=user_data(s, image, run_id, procs),
         InstanceInitiatedShutdownBehavior="terminate",
         InstanceMarketOptions={
             "MarketType": "spot",

@@ -59,7 +59,7 @@ def compare(args: argparse.Namespace) -> None:
 def launch(args: argparse.Namespace) -> None:
     from mesh import aws
 
-    ids = aws.launch(args.run_id, args.machines, args.procs, args.threads)
+    ids = aws.launch(args.run_id, args.machines, args.procs)
     print(f"launched {len(ids)} {aws.INSTANCE_TYPE} Spot machines: {' '.join(ids)}")
 
 
@@ -67,7 +67,7 @@ def run_worker(db_url: str, args: argparse.Namespace) -> None:
     from mesh.worker import work
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(processName)s %(message)s")
-    work(db_url, args.run_id, out=args.out, bucket=args.bucket, video=not args.no_video, threads=args.threads)
+    work(db_url, args.run_id, out=args.out, bucket=args.bucket, video=not args.no_video)
 
 
 def worker(args: argparse.Namespace) -> None:
@@ -112,20 +112,17 @@ def main() -> None:
     p.add_argument("--trials", type=int, help="seeds per variant, overriding the config")
     p.add_argument("--machines", type=int, default=0)
     p.add_argument("--procs", type=int, default=1, help="worker processes per machine")
-    p.add_argument("--threads", type=int, default=0, help="torch threads per process (0 keeps the default)")
     p.set_defaults(func=compare)
 
     p = sub.add_parser("launch", help="start more Spot machines for a queued run")
     p.add_argument("--run-id", required=True)
     p.add_argument("--machines", type=int, required=True)
     p.add_argument("--procs", type=int, default=1)
-    p.add_argument("--threads", type=int, default=0)
     p.set_defaults(func=launch)
 
     p = sub.add_parser("worker", help="claim and run trials until the run is finished")
     p.add_argument("--run-id", required=True)
     p.add_argument("--procs", type=int, default=1)
-    p.add_argument("--threads", type=int, default=0)
     p.add_argument("--out", type=Path, default=Path("out"))
     p.add_argument("--bucket")
     p.add_argument("--no-video", action="store_true")
