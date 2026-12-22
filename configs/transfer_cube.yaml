@@ -1,0 +1,12 @@
+task: AlohaTransferCube-v0
+episode_steps: 400
+seeds: {start: 0, count: 500}
+variants:
+  A:
+    checkpoint: lerobot/act_aloha_sim_transfer_cube_human
+    revision: main
+    n_action_steps: 100
+  B:
+    checkpoint: lerobot/act_aloha_sim_transfer_cube_human
+    revision: main
+    n_action_steps: 50
