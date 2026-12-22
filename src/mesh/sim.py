@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import platform
 import subprocess
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,24 @@ def cpu_model() -> str:
     return f"arm implementer {fields.get('CPU implementer', '?')} part {fields.get('CPU part', '?')}"
 
 
+class DelayedActions:
+    def __init__(self, env, steps: int):
+        self._env, self._steps, self._pending = env, steps, deque()
+
+    def __getattr__(self, name: str):
+        return getattr(self._env, name)
+
+    def reset(self, *args, **kwargs):
+        self._pending.clear()
+        return self._env.reset(*args, **kwargs)
+
+    def step(self, action):
+        if not self._pending:
+            self._pending.extend([action] * self._steps)
+        self._pending.append(action)
+        return self._env.step(self._pending.popleft())
+
+
 class Sim:
     def __init__(self, run: RunConfig, variant_name: str):
         torch.set_num_threads(1)
@@ -57,6 +76,8 @@ class Sim:
 
         envs = make_env(env_cfg, n_envs=1)
         self.env = next(env for tasks in envs.values() for env in tasks.values())
+        if variant.action_delay_steps:
+            self.env = DelayedActions(self.env, variant.action_delay_steps)
         self.env_pre, self.env_post = make_env_pre_post_processors(env_cfg=env_cfg, policy_cfg=policy_cfg)
         descriptor = getattr(self.env, "descriptor", None)
         if descriptor is not None:

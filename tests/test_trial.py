@@ -43,3 +43,33 @@ def test_seed_replays_exactly_within_a_process():
     again = sim.run(1000, video=None)
     assert first.action_sha256 == again.action_sha256
     assert first.outcome is again.outcome
+
+
+def test_zero_delay_keeps_existing_config_hashes():
+    run = config.load(CONFIG)
+    assert run.variant_hash("A") == "8c7ffc2ed484861b"
+    assert run.variant_hash("B") == "460e082956d8c544"
+
+
+def test_delayed_actions_apply_each_action_k_steps_late():
+    from mesh.sim import DelayedActions
+
+    class Recorder:
+        def __init__(self):
+            self.applied = []
+
+        def reset(self, **kwargs):
+            return None
+
+        def step(self, action):
+            self.applied.append(action)
+
+    inner = Recorder()
+    env = DelayedActions(inner, 2)
+    env.reset(seed=0)
+    for a in [10, 11, 12, 13]:
+        env.step(a)
+    assert inner.applied == [10, 10, 10, 11]
+    env.reset(seed=1)
+    env.step(20)
+    assert inner.applied[-1] == 20

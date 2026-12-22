@@ -14,6 +14,7 @@ class Variant:
     checkpoint: str
     revision: str
     n_action_steps: int
+    action_delay_steps: int = 0
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,8 @@ class RunConfig:
     def variant_hash(self, name: str) -> str:
         body = {"task": self.task, "episode_steps": self.episode_steps, **asdict(self.variants[name])}
         del body["name"]
+        if not body["action_delay_steps"]:
+            del body["action_delay_steps"]
         return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -42,6 +45,7 @@ def load(path: Path) -> RunConfig:
             checkpoint=str(v["checkpoint"]),
             revision=str(v.get("revision", "main")),
             n_action_steps=int(v["n_action_steps"]),
+            action_delay_steps=int(v.get("action_delay_steps", 0)),
         )
         for name, v in raw["variants"].items()
     }
