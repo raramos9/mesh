@@ -67,7 +67,9 @@ def run_worker(db_url: str, args: argparse.Namespace) -> None:
     from mesh.worker import work
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(processName)s %(message)s")
-    work(db_url, args.run_id, out=args.out, bucket=args.bucket, video=not args.no_video)
+    work(
+        db_url, args.run_id, lease_s=args.lease_s, out=args.out, bucket=args.bucket, video=not args.no_video
+    )
 
 
 def worker(args: argparse.Namespace) -> None:
@@ -83,6 +85,16 @@ def worker(args: argparse.Namespace) -> None:
         p.start()
     for p in procs:
         p.join()
+
+
+def verify(args: argparse.Namespace) -> None:
+    from mesh import aws, queue
+
+    report = queue.verify(queue.connect(aws.resolve_database_url()), args.run_id)
+    for line in report.lines():
+        print(line)
+    if not report.ok:
+        raise SystemExit(1)
 
 
 def status(args: argparse.Namespace) -> None:
@@ -125,8 +137,13 @@ def main() -> None:
     p.add_argument("--procs", type=int, default=1)
     p.add_argument("--out", type=Path, default=Path("out"))
     p.add_argument("--bucket")
+    p.add_argument("--lease-s", type=int, default=60, help="seconds a claim lasts without a heartbeat")
     p.add_argument("--no-video", action="store_true")
     p.set_defaults(func=worker)
+
+    p = sub.add_parser("verify", help="check that every trial of a run ended with exactly one kept result")
+    p.add_argument("--run-id", required=True)
+    p.set_defaults(func=verify)
 
     p = sub.add_parser("status", help="count a run's trials by state and outcome")
     p.add_argument("--run-id", required=True)

@@ -25,7 +25,12 @@ class Heartbeat:
 
     def beat(self) -> None:
         while not self.stop.wait(self.lease_s / 3):
-            if not queue.renew(self.conn, self.key, self.worker, self.lease_s):
+            try:
+                held = queue.renew(self.conn, self.key, self.worker, self.lease_s)
+            except psycopg.Error:
+                log.exception("heartbeat failed on %s; the lease will expire", self.key.id)
+                return
+            if not held:
                 log.warning("lost lease on %s", self.key.id)
                 return
 
@@ -47,13 +52,18 @@ class VideoStore:
 
             self.s3 = boto3.client("s3")
 
-    def local_path(self, key: TrialKey) -> Path:
-        return self.out / key.run_id / key.variant / f"{key.seed}.mp4"
+    def local_path(self, lease: queue.Lease) -> Path:
+        return self.out / self.object_key(lease)
 
-    def keep(self, key: TrialKey, path: Path) -> str:
+    @staticmethod
+    def object_key(lease: queue.Lease) -> str:
+        key = lease.key
+        return f"{key.run_id}/{key.variant}/{key.seed}/attempt-{lease.attempt}.mp4"
+
+    def keep(self, lease: queue.Lease, path: Path) -> str:
         if self.s3 is None:
             return str(path)
-        object_key = f"{key.run_id}/{key.variant}/{key.seed}.mp4"
+        object_key = self.object_key(lease)
         self.s3.upload_file(str(path), self.bucket, object_key)
         path.unlink()
         return f"s3://{self.bucket}/{object_key}"
@@ -75,7 +85,7 @@ def work(
     conn, beat_conn = queue.connect(db_url), queue.connect(db_url)
     run = queue.load_run(conn, run_id)
     store = VideoStore(out, bucket)
-    sims: dict[str, Sim] = {}
+    sims = {name: Sim(run, name) for name in run.variants}
     done = 0
     while True:
         lease = queue.claim(conn, run_id, worker, lease_s)
@@ -89,12 +99,10 @@ def work(
         with Heartbeat(beat_conn, key, worker, lease_s):
             started = time.perf_counter()
             try:
-                if key.variant not in sims:
-                    sims[key.variant] = Sim(run, key.variant)
                 sim = sims[key.variant]
-                path = store.local_path(key) if video else None
+                path = store.local_path(lease) if video else None
                 episode = sim.run(key.seed, path)
-                kept = store.keep(key, path) if path else None
+                kept = store.keep(lease, path) if path else None
                 record = TrialRecord.from_episode(
                     key, episode, sim.provenance, time.perf_counter() - started, kept
                 )

@@ -142,6 +142,68 @@ def remaining(conn: psycopg.Connection, run_id: str) -> int:
     ).fetchone()[0]
 
 
+@dataclass(frozen=True)
+class Verification:
+    expected: int
+    rows: int
+    recorded: int
+    errors: int
+    stuck: int
+    inconsistent: list[str]
+    retried: int
+
+    @property
+    def ok(self) -> bool:
+        return (
+            self.rows == self.expected
+            and self.recorded + self.errors == self.rows
+            and self.stuck == 0
+            and not self.inconsistent
+        )
+
+    def lines(self) -> list[str]:
+        return [
+            f"trials expected {self.expected}, present {self.rows}",
+            f"recorded {self.recorded}, error {self.errors}, still queued or leased {self.stuck}",
+            f"needed more than one attempt {self.retried}",
+            *(f"inconsistent: {k}" for k in self.inconsistent),
+            "ok" if self.ok else "FAILED",
+        ]
+
+
+def verify(conn: psycopg.Connection, run_id: str) -> Verification:
+    run = load_run(conn, run_id)
+    rows, recorded, errors, stuck, retried = conn.execute(
+        """SELECT count(*), count(*) FILTER (WHERE state = 'recorded'), count(*) FILTER (WHERE state = 'error'),
+                  count(*) FILTER (WHERE state IN ('queued', 'leased')), count(*) FILTER (WHERE attempts > 1)
+           FROM trials WHERE run_id = %s""",
+        (run_id,),
+    ).fetchone()
+    inconsistent = [
+        f"{run_id}/{v}/{s}"
+        for v, s in conn.execute(
+            """SELECT variant, seed FROM trials WHERE run_id = %s AND (
+                   (state = 'recorded' AND (record IS NULL OR outcome IS NULL OR finished_by IS NULL
+                        OR outcome = 'system_error'
+                        OR record->>'outcome' <> outcome
+                        OR record->'key'->>'variant' <> variant OR (record->'key'->>'seed')::int <> seed
+                        OR (record->>'attempts')::int <> attempts))
+                   OR (state = 'error' AND outcome IS DISTINCT FROM 'system_error'))
+               ORDER BY seed, variant""",
+            (run_id,),
+        ).fetchall()
+    ]
+    return Verification(
+        expected=len(run.variants) * run.seed_count,
+        rows=rows,
+        recorded=recorded,
+        errors=errors,
+        stuck=stuck,
+        inconsistent=inconsistent,
+        retried=retried,
+    )
+
+
 def status(conn: psycopg.Connection, run_id: str) -> list[tuple[str, str | None, int]]:
     return conn.execute(
         """SELECT state, outcome, count(*) FROM trials WHERE run_id = %s
