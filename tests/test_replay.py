@@ -14,6 +14,7 @@ from mesh.trial import Episode, Provenance, TrialKey, TrialRecord
 DB = os.environ.get("MESH_TEST_DB")
 CONFIG = Path(__file__).parent.parent / "configs" / "short.yaml"
 RUN = config.load(CONFIG)
+PUBLISHED = frozenset({"a" * 40})
 
 
 def episode(stage: int, action: float = 0.0) -> Episode:
@@ -34,22 +35,22 @@ def test_verdicts():
 
 def test_refuses_a_changed_config():
     with pytest.raises(replaying.Refused, match="config"):
-        replaying.check(RUN, record(episode(1), config_hash="stale"))
-    replaying.check(RUN, record(episode(1)))
+        replaying.check(RUN, record(episode(1), config_hash="stale"), PUBLISHED)
+    replaying.check(RUN, record(episode(1)), PUBLISHED)
 
 
-def test_refuses_a_revision_that_is_not_a_commit():
+def test_refuses_a_revision_outside_the_branch_history():
     recorded = record(episode(1))
-    for revision in ("main", "A" * 40, "a" * 39):
+    for revision in ("main", "b" * 40):
         moved = replace(recorded, provenance=replace(recorded.provenance, checkpoint_revision=revision))
-        with pytest.raises(replaying.Refused, match="not a commit"):
-            replaying.check(RUN, moved)
+        with pytest.raises(replaying.Refused, match="not a commit in the history"):
+            replaying.check(RUN, moved, PUBLISHED)
 
 
 def test_refuses_a_system_error():
     broken = TrialRecord.from_error(TrialKey("r", "A", 3), record(episode(1)).provenance, 1.0, "boom")
     with pytest.raises(replaying.Refused, match="system error"):
-        replaying.check(RUN, broken)
+        replaying.check(RUN, broken, PUBLISHED)
 
 
 def test_sampling_is_fixed_by_its_seed():

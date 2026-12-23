@@ -199,14 +199,22 @@ def replay(args: argparse.Namespace) -> None:
         keys += replaying.sample(queue.failures(conn, run_id), args.failures, args.sampling_seed)
     if not keys:
         raise SystemExit("name trials as run/variant/seed, or pass --run-id to replay sampled failures")
+    from huggingface_hub import HfApi
+
+    histories: dict[tuple[str, str], frozenset[str]] = {}
     jobs = []
     for key in keys:
         record = queue.load_record(conn, key)
         if record is None:
             raise SystemExit(f"{key.id} has no recorded result")
         run = queue.load_run(conn, key.run_id)
+        variant = run.variants[key.variant]
+        branch = (variant.checkpoint, variant.revision)
+        if branch not in histories:
+            commits = HfApi().list_repo_commits(variant.checkpoint, revision=variant.revision)
+            histories[branch] = frozenset(c.commit_id for c in commits)
         try:
-            replaying.check(run, record)
+            replaying.check(run, record, histories[branch])
         except replaying.Refused as refusal:
             raise SystemExit(f"replay refused: {refusal}")
         jobs.append((run, record))
