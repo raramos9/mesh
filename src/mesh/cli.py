@@ -238,6 +238,22 @@ def replay(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def browse(args: argparse.Namespace) -> None:
+    import os
+
+    from mesh import aws, queue
+    from mesh import browse as browsing
+
+    conn = queue.connect(aws.resolve_database_url())
+    bucket = None if os.environ.get("MESH_DB") else aws.stack().video_bucket
+    server = browsing.serve(conn, bucket, args.out, args.port)
+    print(f"browse trials at http://127.0.0.1:{server.server_address[1]}/  (Ctrl-C to stop)", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
 def status(args: argparse.Namespace) -> None:
     from mesh import aws, queue
 
@@ -302,6 +318,11 @@ def main() -> None:
     p.add_argument("--bucket", help="also upload each replay's video and verdict here")
     p.add_argument("--fleet", action="store_true", help="replay on one Spot machine of the recording CPU type")
     p.set_defaults(func=replay)
+
+    p = sub.add_parser("browse", help="open a local page to filter trials and watch their videos")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--out", type=Path, default=Path("out"))
+    p.set_defaults(func=browse)
 
     p = sub.add_parser("status", help="count a run's trials by state and outcome")
     p.add_argument("--run-id", required=True)

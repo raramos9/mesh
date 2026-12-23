@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mesh · trials</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1a1a19);--ink:light-dark(#000,#f2f2ef);--plane:light-dark(#ecece8,#2c2c2a);--line:light-dark(#d8d8d4,#3a3a37);--soft:light-dark(#55554f,#a9a9a3);--y:#ffe600;--fail:light-dark(#b3261e,#ff8a80);--err:light-dark(#7a4b00,#ffb74d)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding:14px 20px;border-bottom:1px solid var(--line)}
+header h1{font-size:18px;font-weight:600;margin:0}
+select,input{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);padding:6px 8px}
+.summary{color:var(--soft);font-size:14px}
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;padding:12px 20px;border-bottom:1px solid var(--line)}
+.group{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.group>span{color:var(--soft);font-size:13px;margin-right:4px}
+button.chip{font:inherit;font-size:14px;color:inherit;background:var(--plane);border:0;padding:5px 10px;cursor:pointer}
+button.chip[aria-pressed=true]{background:var(--y);color:#000;font-weight:600}
+button.chip:focus-visible,tr:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
+label.toggle{display:flex;gap:6px;align-items:center;font-size:14px;cursor:pointer}
+main{display:grid;grid-template-columns:minmax(280px,420px) 1fr;height:calc(100vh - 118px)}
+.list{overflow-y:auto;border-right:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th{position:sticky;top:0;background:var(--bg);text-align:left;font-weight:600;padding:8px 12px;border-bottom:2px solid var(--ink)}
+td{padding:6px 12px;border-bottom:1px solid var(--line)}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:var(--plane)}
+tbody tr[aria-selected=true]{background:var(--y);color:#000}
+tbody tr[aria-selected=true] .o{color:#000}
+.o{font-weight:500}
+.o.failure{color:var(--fail)}
+.o.system_error{color:var(--err)}
+.o.unfinished{color:var(--soft)}
+.count{color:var(--soft);font-size:13px;padding:8px 12px}
+.player{overflow-y:auto;padding:20px}
+.player h2{font-size:20px;font-weight:600;margin:0 0 4px}
+.player .hint{color:var(--soft);font-size:13px;margin:0 0 16px}
+.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:20px}
+.pair video{width:100%;background:#000;aspect-ratio:4/3;display:block}
+.pair .none{aspect-ratio:4/3;background:var(--plane);display:grid;place-items:center;color:var(--soft)}
+.pair h3{font-size:16px;margin:10px 0 6px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:2px 14px;margin:0;font-size:14px}
+dt{color:var(--soft)}
+dd{margin:0}
+.empty{color:var(--soft);padding:40px 20px}
+@media (max-width:760px){main{grid-template-columns:1fr;height:auto}.list{max-height:45vh;border-right:0;border-bottom:1px solid var(--line)}}
+</style>
+</head>
+<body>
+<header>
+<h1>mesh trials</h1>
+<select id="run" aria-label="Run"></select>
+<span class="summary" id="summary"></span>
+</header>
+<div class="filters">
+<div class="group" id="outcomes"><span>Outcome</span></div>
+<div class="group" id="variants"><span>of variant</span></div>
+<label class="toggle"><input type="checkbox" id="disagree"> only seeds where variants disagree</label>
+<input id="seed" type="search" inputmode="numeric" placeholder="seed" aria-label="Find seed" size="6">
+</div>
+<main>
+<div class="list">
+<table><thead id="head"></thead><tbody id="rows"></tbody></table>
+<div class="count" id="count"></div>
+</div>
+<section class="player" id="player" aria-live="polite"><p class="empty">Pick a seed to watch every variant's attempt side by side.</p></section>
+</main>
+<script>
+const OUTCOMES = [
+  ["all", "All"], ["success", "Success"], ["failure", "Failure"],
+  ["system_error", "System error"], ["unfinished", "Unfinished"],
+];
+const LABEL = Object.fromEntries(OUTCOMES);
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+};
+const state = { runs: [], run: null, trials: [], seeds: [], shown: [], outcome: "all", variant: "any", disagree: false, seed: null };
+
+const outcomeOf = (t) => t ? (t.outcome ?? "unfinished") : "unfinished";
+
+function readHash() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  state.outcome = h.get("outcome") ?? "all";
+  state.variant = h.get("variant") ?? "any";
+  state.disagree = h.get("disagree") === "1";
+  state.seed = h.has("seed") ? Number(h.get("seed")) : null;
+  return h.get("run");
+}
+
+function writeHash() {
+  const h = new URLSearchParams({ run: state.run.run_id });
+  if (state.outcome !== "all") h.set("outcome", state.outcome);
+  if (state.variant !== "any") h.set("variant", state.variant);
+  if (state.disagree) h.set("disagree", "1");
+  if (state.seed !== null) h.set("seed", state.seed);
+  history.replaceState(null, "", "#" + h);
+}
+
+async function getJSON(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: ${res.status}`);
+  return res.json();
+}
+
+async function loadRun(runId) {
+  state.run = state.runs.find((r) => r.run_id === runId) ?? state.runs[0];
+  $("run").value = state.run.run_id;
+  const r = state.run;
+  $("summary").textContent = `${r.task} · ${r.trials} trials · ${r.success} success, ${r.failure} failure` +
+    (r.system_error ? `, ${r.system_error} system error` : "") + (r.unfinished ? `, ${r.unfinished} unfinished` : "");
+  state.trials = await getJSON(`/api/trials?run=${encodeURIComponent(r.run_id)}`);
+  const bySeed = new Map();
+  for (const t of state.trials) {
+    if (!bySeed.has(t.seed)) bySeed.set(t.seed, { seed: t.seed, by: {} });
+    bySeed.get(t.seed).by[t.variant] = t;
+  }
+  state.seeds = [...bySeed.values()];
+  if (!["any", ...r.variants].includes(state.variant)) state.variant = "any";
+  render();
+}
+
+function matches(s) {
+  const variants = state.run.variants;
+  const outcomes = variants.map((v) => outcomeOf(s.by[v]));
+  if (state.disagree && new Set(outcomes).size < 2) return false;
+  if (state.outcome === "all") return true;
+  const checked = state.variant === "any" ? outcomes : [outcomeOf(s.by[state.variant])];
+  return checked.includes(state.outcome);
+}
+
+function chips(container, options, current, onPick) {
+  container.replaceChildren(container.firstElementChild);
+  for (const [value, label] of options) {
+    container.append(el("button", {
+      className: "chip", type: "button", textContent: label,
+      ariaPressed: String(value === current), onclick: () => onPick(value),
+    }));
+  }
+}
+
+function render() {
+  const variants = state.run.variants;
+  const counts = Object.fromEntries(OUTCOMES.map(([k]) => [k, 0]));
+  for (const t of state.trials) {
+    if (state.variant === "any" || t.variant === state.variant) counts[outcomeOf(t)]++;
+  }
+  counts.all = state.variant === "any" ? state.trials.length : state.seeds.length;
+  chips($("outcomes"), OUTCOMES.filter(([k]) => k === "all" || counts[k]).map(([k, l]) => [k, `${l} ${counts[k]}`]),
+    state.outcome, (v) => { state.outcome = v; render(); });
+  chips($("variants"), [["any", "any"], ...variants.map((v) => [v, v])],
+    state.variant, (v) => { state.variant = v; render(); });
+  $("disagree").checked = state.disagree;
+
+  $("head").replaceChildren(el("tr", {}, el("th", { textContent: "Seed" }), ...variants.map((v) => el("th", { textContent: v }))));
+  state.shown = state.seeds.filter(matches);
+  $("rows").replaceChildren(...state.shown.map((s) => {
+    const row = el("tr", { tabIndex: -1, onclick: () => select(s.seed) },
+      el("td", { textContent: s.seed }),
+      ...variants.map((v) => {
+        const o = outcomeOf(s.by[v]);
+        return el("td", { className: `o ${o}`, textContent: LABEL[o].toLowerCase() });
+      }));
+    row.dataset.seed = s.seed;
+    row.setAttribute("aria-selected", String(s.seed === state.seed));
+    return row;
+  }));
+  $("count").textContent = `${state.shown.length} of ${state.seeds.length} seeds`;
+  writeHash();
+  showPlayer();
+}
+
+function select(seed, scroll = false) {
+  state.seed = seed;
+  for (const row of $("rows").children) {
+    const on = Number(row.dataset.seed) === seed;
+    row.setAttribute("aria-selected", String(on));
+    if (on && scroll) row.scrollIntoView({ block: "nearest" });
+  }
+  writeHash();
+  showPlayer();
+}
+
+function details(t) {
+  const rows = [["outcome", LABEL[outcomeOf(t)]]];
+  if (t.max_stage !== null) rows.push(["stage reached", `${t.max_stage} of 4`]);
+  if (t.steps !== null) rows.push(["steps", t.steps]);
+  rows.push(["attempts", t.attempts]);
+  if (t.duration_s !== null) rows.push(["run time", `${t.duration_s.toFixed(0)} s`]);
+  return el("dl", {}, ...rows.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", { textContent: v })]));
+}
+
+function showPlayer() {
+  const s = state.seeds.find((x) => x.seed === state.seed);
+  if (!s) {
+    $("player").replaceChildren(el("p", { className: "empty", textContent: "Pick a seed to watch every variant's attempt side by side." }));
+    return;
+  }
+  const run = state.run.run_id;
+  const panes = state.run.variants.map((v) => {
+    const t = s.by[v];
+    const media = t?.video
+      ? el("video", { controls: true, muted: true, playsInline: true, preload: "metadata",
+          src: `/video?run=${encodeURIComponent(run)}&variant=${encodeURIComponent(v)}&seed=${s.seed}` })
+      : el("div", { className: "none", textContent: "no video" });
+    return el("div", {}, media, el("h3", { textContent: v }), t ? details(t) : el("p", { textContent: "not queued" }));
+  });
+  const play = el("button", { className: "chip", type: "button", textContent: "Play both from the start",
+    onclick: () => { for (const v of $("player").querySelectorAll("video")) { v.currentTime = 0; v.play(); } } });
+  $("player").replaceChildren(
+    el("h2", { textContent: `Seed ${s.seed}` }),
+    el("p", { className: "hint", textContent: "Same starting position for every variant. ↑ ↓ or j k to move between seeds." }),
+    el("div", { className: "pair" }, ...panes),
+    el("p", {}, play),
+  );
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.target.closest?.("input, select")) return;
+  const step = { ArrowDown: 1, j: 1, ArrowUp: -1, k: -1 }[e.key];
+  if (!step || !state.shown.length) return;
+  e.preventDefault();
+  const i = state.shown.findIndex((s) => s.seed === state.seed);
+  const next = state.shown[Math.min(Math.max(i + step, 0), state.shown.length - 1)];
+  select(next.seed, true);
+});
+$("run").onchange = (e) => { state.seed = null; loadRun(e.target.value); };
+$("disagree").onchange = (e) => { state.disagree = e.target.checked; render(); };
+$("seed").onchange = (e) => {
+  const seed = Number(e.target.value);
+  if (!state.seeds.some((s) => s.seed === seed)) return;
+  if (!state.shown.some((s) => s.seed === seed)) { state.outcome = "all"; state.disagree = false; render(); }
+  select(seed, true);
+};
+
+(async () => {
+  const wanted = readHash();
+  state.runs = await getJSON("/api/runs");
+  if (!state.runs.length) {
+    $("player").replaceChildren(el("p", { className: "empty", textContent: "No runs yet. Queue one with mesh compare." }));
+    return;
+  }
+  $("run").replaceChildren(...state.runs.map((r) => el("option", { value: r.run_id, textContent: `${r.run_id} · ${r.variants.join(" vs ")}` })));
+  await loadRun(wanted);
+})();
+</script>
+</body>
+</html>
