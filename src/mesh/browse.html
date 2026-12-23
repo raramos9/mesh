@@ -44,6 +44,29 @@ dl{display:grid;grid-template-columns:auto 1fr;gap:2px 14px;margin:0;font-size:1
 dt{color:var(--soft)}
 dd{margin:0}
 .empty{color:var(--soft);padding:40px 20px}
+.progress{margin:0 0 24px}
+.stats{display:flex;flex-wrap:wrap;gap:4px 18px;align-items:baseline;font-size:14px;color:var(--soft);margin:0 0 10px}
+.stats b{color:var(--ink);font-weight:600;font-size:16px}
+.live{display:inline-flex;gap:6px;align-items:center}
+.live i{width:8px;height:8px;border-radius:50%;background:var(--soft)}
+.live.on{color:var(--ink)}
+.live.on i{background:#2e9e44;animation:pulse 1.2s infinite}
+.strip{display:grid;grid-template-columns:2.5em 1fr;gap:8px;align-items:start;margin-bottom:6px;font-weight:600;font-size:14px}
+.cells{display:grid;grid-template-columns:repeat(auto-fill,10px);gap:2px}
+.cells span{width:10px;height:10px;cursor:pointer;background:var(--plane);position:relative}
+.cells .queued{background:transparent;box-shadow:inset 0 0 0 1px var(--line)}
+.cells .leased{background:var(--y);animation:pulse 1.2s infinite}
+.cells .success{background:var(--ink)}
+.cells .failure{background:var(--fail)}
+.cells .system_error{background:var(--err)}
+.cells .retried::after{content:"";position:absolute;inset:3px;background:var(--y)}
+.cells .current{outline:2px solid var(--ink);outline-offset:1px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px;color:var(--soft);margin-top:8px}
+.legend span{display:inline-flex;gap:5px;align-items:center}
+.legend .cells{display:inline-block}
+.legend .cells span{display:inline-block;cursor:default;vertical-align:-1px}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.cells .leased,.live.on i{animation:none}}
 @media (max-width:760px){main{grid-template-columns:1fr;height:auto}.list{max-height:45vh;border-right:0;border-bottom:1px solid var(--line)}}
 </style>
 </head>
@@ -64,7 +87,10 @@ dd{margin:0}
 <table><thead id="head"></thead><tbody id="rows"></tbody></table>
 <div class="count" id="count"></div>
 </div>
-<section class="player" id="player" aria-live="polite"><p class="empty">Pick a seed to watch every variant's attempt side by side.</p></section>
+<section class="player">
+<div class="progress" id="progress"></div>
+<div id="player" aria-live="polite"></div>
+</section>
 </main>
 <script>
 const OUTCOMES = [
@@ -78,7 +104,9 @@ const el = (tag, props = {}, ...children) => {
   node.append(...children);
   return node;
 };
-const state = { runs: [], run: null, trials: [], seeds: [], shown: [], outcome: "all", variant: "any", disagree: false, seed: null };
+const state = { runs: [], run: null, trials: [], seeds: [], shown: [], outcome: "all", variant: "any", disagree: false, seed: null, cells: new Map(), poll: null };
+const POLL_MS = 3000;
+const RATE_WINDOW_S = 600;
 
 const outcomeOf = (t) => t ? (t.outcome ?? "unfinished") : "unfinished";
 
@@ -106,21 +134,118 @@ async function getJSON(url) {
   return res.json();
 }
 
-async function loadRun(runId) {
-  state.run = state.runs.find((r) => r.run_id === runId) ?? state.runs[0];
-  $("run").value = state.run.run_id;
-  const r = state.run;
-  $("summary").textContent = `${r.task} · ${r.trials} trials · ${r.success} success, ${r.failure} failure` +
-    (r.system_error ? `, ${r.system_error} system error` : "") + (r.unfinished ? `, ${r.unfinished} unfinished` : "");
-  state.trials = await getJSON(`/api/trials?run=${encodeURIComponent(r.run_id)}`);
+function setTrials(trials) {
+  state.trials = trials;
   const bySeed = new Map();
-  for (const t of state.trials) {
+  for (const t of trials) {
     if (!bySeed.has(t.seed)) bySeed.set(t.seed, { seed: t.seed, by: {} });
     bySeed.get(t.seed).by[t.variant] = t;
   }
   state.seeds = [...bySeed.values()];
-  if (!["any", ...r.variants].includes(state.variant)) state.variant = "any";
+  const n = (o) => trials.filter((t) => outcomeOf(t) === o).length;
+  $("summary").textContent = `${state.run.task} · ${trials.length} trials · ${n("success")} success, ${n("failure")} failure` +
+    (n("system_error") ? `, ${n("system_error")} system error` : "") + (n("unfinished") ? `, ${n("unfinished")} unfinished` : "");
+}
+
+async function loadRun(runId) {
+  clearTimeout(state.poll);
+  state.run = state.runs.find((r) => r.run_id === runId) ?? state.runs[0];
+  $("run").value = state.run.run_id;
+  setTrials(await getJSON(`/api/trials?run=${encodeURIComponent(state.run.run_id)}`));
+  if (!["any", ...state.run.variants].includes(state.variant)) state.variant = "any";
+  buildGrid();
   render();
+  schedulePoll();
+}
+
+function schedulePoll() {
+  clearTimeout(state.poll);
+  if (state.trials.some((t) => outcomeOf(t) === "unfinished")) state.poll = setTimeout(poll, POLL_MS);
+  updateProgress();
+}
+
+async function poll() {
+  const run = state.run;
+  let trials;
+  try {
+    trials = await getJSON(`/api/trials?run=${encodeURIComponent(run.run_id)}`);
+  } catch {
+    state.poll = setTimeout(poll, POLL_MS * 2);
+    return;
+  }
+  if (run !== state.run) return;
+  const selected = (seeds) => JSON.stringify(seeds.find((s) => s.seed === state.seed)?.by ?? null);
+  const before = selected(state.seeds);
+  setTrials(trials);
+  render(selected(state.seeds) !== before);
+  schedulePoll();
+}
+
+const cellClass = (t) => t.state === "queued" || t.state === "leased" ? t.state : (t.outcome ?? "system_error");
+
+function cellTitle(t) {
+  const what = { queued: "queued", leased: "running" }[t.state] ?? LABEL[outcomeOf(t)].toLowerCase();
+  return `${t.variant} · seed ${t.seed} · ${what}` + (t.attempts > 1 ? ` · attempt ${t.attempts}` : "");
+}
+
+function buildGrid() {
+  state.cells = new Map();
+  const strips = state.run.variants.map((v) => {
+    const cells = el("div", { className: "cells" });
+    for (const t of state.trials.filter((x) => x.variant === v)) {
+      const cell = el("span");
+      cell.dataset.seed = t.seed;
+      state.cells.set(`${v}/${t.seed}`, cell);
+      cells.append(cell);
+    }
+    cells.onclick = (e) => { if (e.target.dataset.seed) jump(Number(e.target.dataset.seed)); };
+    return el("div", { className: "strip" }, el("span", { textContent: v }), cells);
+  });
+  const swatch = (cls, label) => el("span", {}, el("span", { className: "cells" }, el("span", { className: cls })), label);
+  $("progress").replaceChildren(
+    el("p", { className: "stats", id: "stats" }),
+    ...strips,
+    el("div", { className: "legend" }, swatch("queued", "queued"), swatch("leased", "running"), swatch("success", "success"),
+      swatch("failure", "failure"), swatch("system_error", "system error"), swatch("success retried", "needed a retry")),
+  );
+}
+
+function updateProgress() {
+  for (const t of state.trials) {
+    const cell = state.cells.get(`${t.variant}/${t.seed}`);
+    if (!cell) continue;
+    cell.className = cellClass(t) + (t.attempts > 1 && t.state !== "leased" ? " retried" : "") + (t.seed === state.seed ? " current" : "");
+    cell.title = cellTitle(t);
+  }
+  const total = state.trials.length;
+  const running = state.trials.filter((t) => t.state === "leased").length;
+  const finished = state.trials.filter((t) => t.state === "recorded" || t.state === "error").length;
+  const retried = state.trials.filter((t) => t.attempts > 1).length;
+  const live = finished < total;
+  const times = state.trials.map((t) => t.recorded_at).filter((x) => x !== null).sort((a, b) => a - b);
+  const parts = [
+    el("span", { className: "live" + (live ? " on" : "") }, el("i"), live ? "live" : "finished"),
+    el("span", {}, el("b", { textContent: `${finished} of ${total}` }), " done"),
+  ];
+  if (running) parts.push(el("span", {}, el("b", { textContent: running }), " running"));
+  if (live && times.length) {
+    const now = Date.now() / 1000;
+    const since = Math.max(now - RATE_WINDOW_S, times[0]);
+    const recent = times.filter((x) => x >= since).length;
+    const perMin = recent / Math.max((now - since) / 60, 1 / 60);
+    parts.push(el("span", {}, el("b", { textContent: perMin.toFixed(1) }), " trials a minute"));
+    if (perMin > 0) parts.push(el("span", {}, "about ", el("b", { textContent: `${Math.ceil((total - finished) / perMin)} min` }), " left"));
+  } else if (!live && times.length > 1) {
+    parts.push(el("span", {}, el("b", { textContent: `${Math.round((times.at(-1) - times[0]) / 60)} min` }), " from first to last result"));
+  }
+  if (retried) parts.push(el("span", {}, el("b", { textContent: retried }), " needed a retry"));
+  $("stats").replaceChildren(...parts);
+}
+
+function jump(seed) {
+  if (!state.seeds.some((s) => s.seed === seed)) return;
+  if (!state.shown.some((s) => s.seed === seed)) { state.outcome = "all"; state.disagree = false; render(false); }
+  select(seed, true);
 }
 
 function matches(s) {
@@ -142,7 +267,7 @@ function chips(container, options, current, onPick) {
   }
 }
 
-function render() {
+function render(player = true) {
   const variants = state.run.variants;
   const counts = Object.fromEntries(OUTCOMES.map(([k]) => [k, 0]));
   for (const t of state.trials) {
@@ -170,7 +295,8 @@ function render() {
   }));
   $("count").textContent = `${state.shown.length} of ${state.seeds.length} seeds`;
   writeHash();
-  showPlayer();
+  updateProgress();
+  if (player) showPlayer();
 }
 
 function select(seed, scroll = false) {
@@ -181,6 +307,7 @@ function select(seed, scroll = false) {
     if (on && scroll) row.scrollIntoView({ block: "nearest" });
   }
   writeHash();
+  updateProgress();
   showPlayer();
 }
 
@@ -229,12 +356,7 @@ document.addEventListener("keydown", (e) => {
 });
 $("run").onchange = (e) => { state.seed = null; loadRun(e.target.value); };
 $("disagree").onchange = (e) => { state.disagree = e.target.checked; render(); };
-$("seed").onchange = (e) => {
-  const seed = Number(e.target.value);
-  if (!state.seeds.some((s) => s.seed === seed)) return;
-  if (!state.shown.some((s) => s.seed === seed)) { state.outcome = "all"; state.disagree = false; render(); }
-  select(seed, true);
-};
+$("seed").onchange = (e) => jump(Number(e.target.value));
 
 (async () => {
   const wanted = readHash();

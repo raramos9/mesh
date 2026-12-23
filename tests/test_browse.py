@@ -58,6 +58,8 @@ def test_server_lists_runs_trials_and_serves_only_recorded_videos(tmp_path):
         rows = json.loads(get(f"/api/trials?run={run_id}"))
         a0 = next(t for t in rows if (t["variant"], t["seed"]) == ("A", 0))
         assert (a0["outcome"], a0["max_stage"], a0["video"]) == ("success", 4, True)
+        assert isinstance(a0["recorded_at"], float)
+        assert next(t for t in rows if t["seed"] == 1)["recorded_at"] is None
         assert get(f"/video?run={run_id}&variant=A&seed=0") == b"not really an mp4"
         for path in (f"/video?run={run_id}&variant=B&seed=0", f"/video?run={run_id}&variant=A&seed=1"):
             with pytest.raises(urllib.error.HTTPError, match="404"):

@@ -42,7 +42,7 @@ def trials(conn: psycopg.Connection, run_id: str) -> list[dict]:
     rows = conn.execute(
         """SELECT variant, seed, state, outcome, attempts,
                   (record->>'max_stage')::int, (record->>'steps')::int, (record->>'duration_s')::float,
-                  record->>'video' IS NOT NULL
+                  record->>'video' IS NOT NULL, extract(epoch FROM recorded_at)::float
            FROM trials WHERE run_id = %s ORDER BY seed, variant""",
         (run_id,),
     ).fetchall()
@@ -57,8 +57,9 @@ def trials(conn: psycopg.Connection, run_id: str) -> list[dict]:
             "steps": steps,
             "duration_s": duration,
             "video": has_video,
+            "recorded_at": recorded_at,
         }
-        for variant, seed, state, outcome, attempts, max_stage, steps, duration, has_video in rows
+        for variant, seed, state, outcome, attempts, max_stage, steps, duration, has_video, recorded_at in rows
     ]
 
 
