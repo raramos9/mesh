@@ -21,7 +21,7 @@ def episode(stage: int, action: float = 0.0) -> Episode:
 
 
 def record(ep: Episode, variant: str = "A", config_hash: str | None = None) -> TrialRecord:
-    provenance = Provenance("ckpt", "rev", config_hash or RUN.variant_hash(variant), "img", "cpu")
+    provenance = Provenance("ckpt", "a" * 40, config_hash or RUN.variant_hash(variant), "img", "cpu")
     return TrialRecord.from_episode(TrialKey("r", variant, 3), ep, provenance, 1.0, None)
 
 
@@ -36,6 +36,14 @@ def test_refuses_a_changed_config():
     with pytest.raises(replaying.Refused, match="config"):
         replaying.check(RUN, record(episode(1), config_hash="stale"))
     replaying.check(RUN, record(episode(1)))
+
+
+def test_refuses_a_revision_that_is_not_a_commit():
+    recorded = record(episode(1))
+    for revision in ("main", "A" * 40, "a" * 39):
+        moved = replace(recorded, provenance=replace(recorded.provenance, checkpoint_revision=revision))
+        with pytest.raises(replaying.Refused, match="not a commit"):
+            replaying.check(RUN, moved)
 
 
 def test_refuses_a_system_error():
@@ -78,6 +86,13 @@ def test_loads_records_and_lists_failures():
     loaded = queue.load_record(conn, failed[0])
     assert loaded.key == failed[0] and loaded.outcome == "failure"
     assert queue.load_record(conn, TrialKey(run_id, "A", 10_000)) is None
+
+    tampered = replace(loaded, key=TrialKey("../../etc", "A", 0))
+    conn.execute(
+        "UPDATE trials SET record = %s WHERE run_id = %s AND variant = %s AND seed = %s",
+        (tampered.to_json(), run_id, failed[0].variant, failed[0].seed),
+    )
+    assert queue.load_record(conn, failed[0]).key == failed[0]
 
 
 def test_replay_round_trips_through_json():

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 
@@ -63,6 +64,8 @@ class Replay:
 def check(run: RunConfig, record: TrialRecord) -> None:
     if record.action_sha256 is None:
         raise Refused(f"{record.key.id} ended in a system error, so there is nothing to replay")
+    if not re.fullmatch(r"[0-9a-f]{40}", record.provenance.checkpoint_revision):
+        raise Refused(f"{record.key.id} names checkpoint revision {record.provenance.checkpoint_revision!r}, not a commit")
     expected = run.variant_hash(record.key.variant)
     if record.provenance.config_hash != expected:
         raise Refused(
