@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -80,7 +81,7 @@ def latest_image(s: Stack) -> str:
     return f"{s.image_repository}@{newest['imageDigest']}"
 
 
-def user_data(s: Stack, image: str, run_id: str, procs: int) -> str:
+def user_data(s: Stack, image: str, command: str) -> str:
     registry = s.image_repository.split("/", 1)[0]
     return f"""#!/bin/bash
 shutdown -h +{MAX_MINUTES}
@@ -91,13 +92,21 @@ docker pull {image}
 docker run --rm --network host \\
   -e AWS_DEFAULT_REGION={REGION} -e MESH_IMAGE={image} -e LP_NUM_THREADS=1 \\
   -e MESH_DB_HOST={s.database_host} -e MESH_DB_SECRET_ARN={s.worker_database_secret_arn} \\
-  {image} worker --run-id {run_id} --procs {procs} --bucket {s.video_bucket} \\
+  {image} {command} --bucket {s.video_bucket} \\
   > /var/log/mesh-worker.log 2>&1
 shutdown -h now
 """
 
 
 def launch(run_id: str, machines: int, procs: int) -> list[str]:
+    return start(run_id, machines, f"worker --run-id {shlex.quote(run_id)} --procs {procs}")
+
+
+def launch_replay(tag: str, trial_ids: list[str], procs: int) -> list[str]:
+    return start(tag, 1, shlex.join(["replay", *trial_ids, "--procs", str(procs)]))
+
+
+def start(tag: str, machines: int, command: str) -> list[str]:
     if not 1 <= machines <= MAX_MACHINES:
         raise ValueError(f"machines must be between 1 and {MAX_MACHINES}")
     s = stack()
@@ -111,7 +120,7 @@ def launch(run_id: str, machines: int, procs: int) -> list[str]:
         MaxCount=machines,
         IamInstanceProfile={"Arn": s.worker_profile_arn},
         SecurityGroupIds=[s.worker_security_group_id],
-        UserData=user_data(s, image, run_id, procs),
+        UserData=user_data(s, image, command),
         InstanceInitiatedShutdownBehavior="terminate",
         InstanceMarketOptions={
             "MarketType": "spot",
@@ -119,7 +128,7 @@ def launch(run_id: str, machines: int, procs: int) -> list[str]:
         },
         MetadataOptions={"HttpTokens": "required", "HttpPutResponseHopLimit": 2},
         TagSpecifications=[
-            {"ResourceType": "instance", "Tags": [{"Key": "mesh-run", "Value": run_id}, {"Key": "Name", "Value": f"mesh-{run_id}"}]}
+            {"ResourceType": "instance", "Tags": [{"Key": "mesh-run", "Value": tag}, {"Key": "Name", "Value": f"mesh-{tag}"}]}
         ],
     )
     return [i["InstanceId"] for i in reply["Instances"]]

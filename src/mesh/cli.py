@@ -113,6 +113,123 @@ def report(args: argparse.Namespace) -> None:
     print(f"wrote {path}")
 
 
+def replay_jobs(jobs: list, out: Path, video: bool, bucket: str | None) -> list:
+    from mesh import replay as replaying
+    from mesh.sim import Sim
+
+    s3 = None
+    if bucket:
+        import boto3
+
+        s3 = boto3.client("s3")
+    sims: dict[tuple[str, str, str], Sim] = {}
+    results = []
+    for run, record in jobs:
+        key, revision = record.key, record.provenance.checkpoint_revision
+        sim_key = (record.provenance.config_hash, key.variant, revision)
+        if sim_key not in sims:
+            sims[sim_key] = Sim(run, key.variant, revision=revision)
+        sim = sims[sim_key]
+        name = replaying.stem(key)
+        path = (out / name).with_suffix(".mp4") if video else None
+        episode = sim.run(key.seed, path)
+        kept = str(path) if path else None
+        if s3 and path:
+            s3.upload_file(str(path), bucket, f"{name}.mp4")
+            kept = f"s3://{bucket}/{name}.mp4"
+        result = replaying.build(record, episode, sim.provenance, kept)
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
+        (out / name).with_suffix(".json").write_text(result.to_json())
+        if s3:
+            s3.put_object(Bucket=bucket, Key=f"{name}.json", Body=result.to_json().encode())
+        print(result.line(), flush=True)
+        results.append(result)
+    return results
+
+
+def replay_on_fleet(jobs: list, out: Path, procs: int) -> list:
+    import json
+    from datetime import datetime, timezone
+
+    import boto3
+    from botocore.exceptions import ClientError
+
+    from mesh import aws
+    from mesh import replay as replaying
+
+    bucket = aws.stack().video_bucket
+    s3 = boto3.client("s3", region_name=aws.REGION)
+    started = datetime.now(timezone.utc)
+    tag = f"replay-{started:%Y%m%d-%H%M%S}"
+    ids = aws.launch_replay(tag, [record.key.id for _, record in jobs], procs)
+    print(f"launched {aws.INSTANCE_TYPE} Spot machine {' '.join(ids)} as {tag}; waiting for {len(jobs)} replays")
+    pending = sorted((record.key for _, record in jobs), key=lambda k: (k.seed, k.variant))
+    results = []
+    deadline = time.monotonic() + aws.MAX_MINUTES * 60
+    while pending:
+        stopped = all(i["State"]["Name"] in ("shutting-down", "terminated") for i in aws.instances(tag))
+        for key in list(pending):
+            name = f"{replaying.stem(key)}.json"
+            try:
+                obj = s3.get_object(Bucket=bucket, Key=name, IfModifiedSince=started)
+            except ClientError as e:
+                if e.response["Error"]["Code"] in ("NoSuchKey", "304", "NotModified"):
+                    continue
+                raise
+            result = replaying.Replay.from_dict(json.loads(obj["Body"].read()))
+            (out / name).parent.mkdir(parents=True, exist_ok=True)
+            (out / name).write_text(result.to_json())
+            print(result.line(), flush=True)
+            results.append(result)
+            pending.remove(key)
+        if pending and (stopped or time.monotonic() > deadline):
+            raise SystemExit(f"{tag} stopped with {len(pending)} replays missing: {[k.id for k in pending]}")
+        if pending:
+            time.sleep(20)
+    return results
+
+
+def replay(args: argparse.Namespace) -> None:
+    from mesh import aws, queue
+    from mesh import replay as replaying
+
+    conn = queue.connect(aws.resolve_database_url())
+    keys = [replaying.parse_key(text) for text in args.trial]
+    for run_id in args.run_id:
+        keys += replaying.sample(queue.failures(conn, run_id), args.failures, args.sampling_seed)
+    if not keys:
+        raise SystemExit("name trials as run/variant/seed, or pass --run-id to replay sampled failures")
+    jobs = []
+    for key in keys:
+        record = queue.load_record(conn, key)
+        if record is None:
+            raise SystemExit(f"{key.id} has no recorded result")
+        run = queue.load_run(conn, key.run_id)
+        try:
+            replaying.check(run, record)
+        except replaying.Refused as refusal:
+            raise SystemExit(f"replay refused: {refusal}")
+        jobs.append((run, record))
+    conn.close()
+
+    procs = min(args.procs, len(jobs))
+    if args.fleet:
+        results = replay_on_fleet(jobs, args.out, procs)
+    elif procs == 1:
+        results = replay_jobs(jobs, args.out, not args.no_video, args.bucket)
+    else:
+        ctx = multiprocessing.get_context("spawn")
+        with ctx.Pool(procs) as pool:
+            shards = pool.starmap(
+                replay_jobs, [(jobs[i::procs], args.out, not args.no_video, args.bucket) for i in range(procs)]
+            )
+        results = [r for shard in shards for r in shard]
+    counts = {v: sum(r.verdict == v for r in results) for v in replaying.Verdict}
+    print(", ".join(f"{verdict} {n}" for verdict, n in counts.items()))
+    if counts[replaying.Verdict.DIFFERENT_OUTCOME]:
+        raise SystemExit(1)
+
+
 def status(args: argparse.Namespace) -> None:
     from mesh import aws, queue
 
@@ -165,6 +282,18 @@ def main() -> None:
     p.add_argument("--run-id", required=True)
     p.add_argument("--out", type=Path, default=Path("out"))
     p.set_defaults(func=report)
+
+    p = sub.add_parser("replay", help="rerun recorded trials and check they reproduce")
+    p.add_argument("trial", nargs="*", default=[], help="trial id as run/variant/seed")
+    p.add_argument("--run-id", nargs="+", default=[], help="replay sampled failures from these runs")
+    p.add_argument("--failures", type=int, default=20, help="failures to sample per run")
+    p.add_argument("--sampling-seed", type=int, default=0)
+    p.add_argument("--procs", type=int, default=1)
+    p.add_argument("--out", type=Path, default=Path("out"))
+    p.add_argument("--no-video", action="store_true")
+    p.add_argument("--bucket", help="also upload each replay's video and verdict here")
+    p.add_argument("--fleet", action="store_true", help="replay on one Spot machine of the recording CPU type")
+    p.set_defaults(func=replay)
 
     p = sub.add_parser("status", help="count a run's trials by state and outcome")
     p.add_argument("--run-id", required=True)

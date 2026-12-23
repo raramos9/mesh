@@ -102,5 +102,16 @@ class TrialRecord:
             error=error,
         )
 
+    @classmethod
+    def from_dict(cls, raw: dict) -> TrialRecord:
+        return cls(
+            **{
+                **raw,
+                "key": TrialKey(**raw["key"]),
+                "outcome": Outcome(raw["outcome"]),
+                "provenance": Provenance(**raw["provenance"]),
+            }
+        )
+
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)

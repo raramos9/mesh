@@ -88,6 +88,23 @@ def load_run(conn: psycopg.Connection, run_id: str) -> RunConfig:
     return _parse_run(conn.execute("SELECT config FROM runs WHERE run_id = %s", (run_id,)).fetchone()[0])
 
 
+def load_record(conn: psycopg.Connection, key: TrialKey) -> TrialRecord | None:
+    row = conn.execute(
+        "SELECT record FROM trials WHERE run_id = %s AND variant = %s AND seed = %s AND state = 'recorded'",
+        (key.run_id, key.variant, key.seed),
+    ).fetchone()
+    return TrialRecord.from_dict(row[0]) if row else None
+
+
+def failures(conn: psycopg.Connection, run_id: str) -> list[TrialKey]:
+    rows = conn.execute(
+        """SELECT variant, seed FROM trials WHERE run_id = %s AND state = 'recorded' AND outcome = 'failure'
+           ORDER BY seed, variant""",
+        (run_id,),
+    ).fetchall()
+    return [TrialKey(run_id, variant, seed) for variant, seed in rows]
+
+
 def claim(conn: psycopg.Connection, run_id: str, worker: str, lease_s: int) -> Lease | None:
     with conn.transaction():
         conn.execute(
