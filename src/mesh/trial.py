@@ -54,6 +54,13 @@ class Provenance:
     config_hash: str
     image: str
     cpu_model: str
+    gpu_model: str | None = None
+
+    def to_dict(self) -> dict:
+        raw = asdict(self)
+        if raw["gpu_model"] is None:
+            del raw["gpu_model"]
+        return raw
 
 
 @dataclass(frozen=True)
@@ -112,4 +119,6 @@ class TrialRecord:
         )
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=2)
+        raw = asdict(self)
+        raw["provenance"] = self.provenance.to_dict()
+        return json.dumps(raw, indent=2)

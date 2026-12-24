@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 SUCCESS_STAGE = {"aloha": 4, "libero": 1}
+DEVICES = {"aloha": {"cpu"}, "libero": {"cpu", "cuda"}}
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,13 @@ class RunConfig:
     seed_count: int
     variants: dict[str, Variant]
     env: str = "aloha"
+    device: str = "cpu"
+
+    def to_dict(self) -> dict:
+        raw = asdict(self)
+        if self.device == "cpu":
+            del raw["device"]
+        return raw
 
     @property
     def success_stage(self) -> int:
@@ -41,6 +49,8 @@ class RunConfig:
         del body["name"]
         if self.env != "aloha":
             body["env"] = self.env
+        if self.device != "cpu":
+            body["device"] = self.device
         if not body["action_delay_steps"]:
             del body["action_delay_steps"]
         return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
@@ -55,6 +65,9 @@ def load(path: Path) -> RunConfig:
     env = str(raw.get("env", "aloha"))
     if env not in SUCCESS_STAGE:
         raise ValueError(f"{path}: env must be one of {sorted(SUCCESS_STAGE)}, found {env!r}")
+    device = str(raw.get("device", "cpu"))
+    if device not in DEVICES[env]:
+        raise ValueError(f"{path}: env {env} supports device {sorted(DEVICES[env])}, found {device!r}")
     variants = {
         name: Variant(
             name=name,
@@ -74,6 +87,7 @@ def load(path: Path) -> RunConfig:
         seed_count=int(raw["seeds"]["count"]),
         variants=variants,
         env=env,
+        device=device,
     )
 
 

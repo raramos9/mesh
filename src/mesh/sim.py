@@ -78,6 +78,7 @@ class Sim:
             config_hash=run.variant_hash(variant_name),
             image=os.environ.get("MESH_IMAGE", "local"),
             cpu_model=cpu_model(),
+            gpu_model=torch.cuda.get_device_name(0) if run.device == "cuda" else None,
         )
 
         rename_map = RENAME_MAP[run.env]
@@ -87,7 +88,7 @@ class Sim:
             cli_overrides=[f"--n_action_steps={variant.n_action_steps}"],
         )
         policy_cfg.pretrained_path = Path(variant.checkpoint)
-        policy_cfg.device = "cpu"
+        policy_cfg.device = run.device
 
         self.run_config, self.delay = run, variant.action_delay_steps
         if run.env == "libero":
@@ -119,7 +120,7 @@ class Sim:
             pretrained_path=policy_cfg.pretrained_path,
             pretrained_revision=revision,
             preprocessor_overrides={
-                "device_processor": {"device": "cpu"},
+                "device_processor": {"device": run.device},
                 "rename_observations_processor": {"rename_map": rename_map},
             },
         )

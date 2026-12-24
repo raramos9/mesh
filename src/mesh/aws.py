@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,15 +23,33 @@ class Platform:
     ami_parameter: str
     image_tag: str
     hourly_usd: float
+    root_gb: int
+    max_procs: int
+    docker_args: str
 
 
 AMI = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-"
-ROOT_GB = 40
+GPU_AMI = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id"
 GP3_USD_PER_GB_HOUR = 0.08 / 730
+
+
+def _platform(
+    instance_type: str, ami_parameter: str, image_tag: str, on_demand_usd: float, root_gb: int, max_procs: int, docker_args: str = ""
+) -> Platform:
+    return Platform(instance_type, ami_parameter, image_tag, on_demand_usd + root_gb * GP3_USD_PER_GB_HOUR, root_gb, max_procs, docker_args)
+
+
 PLATFORMS = {
-    "aloha": Platform("c7g.xlarge", AMI + "arm64", "aloha", 0.145 + ROOT_GB * GP3_USD_PER_GB_HOUR),
-    "libero": Platform("c7i.2xlarge", AMI + "x86_64", "libero", 0.357 + ROOT_GB * GP3_USD_PER_GB_HOUR),
+    ("aloha", "cpu"): _platform("c7g.xlarge", AMI + "arm64", "aloha", 0.145, 40, 4),
+    ("libero", "cpu"): _platform("c7i.2xlarge", AMI + "x86_64", "libero", 0.357, 40, 4),
+    ("libero", "cuda"): _platform(
+        "g6.xlarge", GPU_AMI, "libero-cuda", 0.8048, 100, 3, "--gpus all -e NVIDIA_DRIVER_CAPABILITIES=all"
+    ),
 }
+
+
+def platform(run) -> Platform:
+    return PLATFORMS[(run.env, run.device)]
 
 
 @dataclass(frozen=True)
@@ -88,21 +107,23 @@ def worker_password() -> str | None:
     return credentials(stack().worker_database_secret_arn)[1]
 
 
+def newest_image_digest(image_details: list[dict], image_tag: str) -> str | None:
+    pattern = re.compile(rf"{re.escape(image_tag)}-r\d+")
+    images = [i for i in image_details if any(pattern.fullmatch(tag) for tag in i.get("imageTags", []))]
+    return max(images, key=lambda i: i["imagePushedAt"])["imageDigest"] if images else None
+
+
 def latest_image(s: Stack, platform: Platform) -> str:
     ecr = boto3.client("ecr", region_name=REGION)
     name = s.image_repository.split("/", 1)[1]
     pages = ecr.get_paginator("describe_images").paginate(repositoryName=name, filter={"tagStatus": "TAGGED"})
-    images = [
-        i for page in pages for i in page["imageDetails"]
-        if any(tag.startswith(f"{platform.image_tag}-") for tag in i.get("imageTags", []))
-    ]
-    if not images:
-        raise RuntimeError(f"no image tagged {platform.image_tag}-* in {s.image_repository}")
-    newest = max(images, key=lambda i: i["imagePushedAt"])
-    return f"{s.image_repository}@{newest['imageDigest']}"
+    digest = newest_image_digest([i for page in pages for i in page["imageDetails"]], platform.image_tag)
+    if digest is None:
+        raise RuntimeError(f"no image tagged {platform.image_tag}-rN in {s.image_repository}")
+    return f"{s.image_repository}@{digest}"
 
 
-def user_data(s: Stack, tag: str, image: str, command: str, minutes: int) -> str:
+def user_data(s: Stack, tag: str, image: str, command: str, minutes: int, docker_args: str = "") -> str:
     registry = s.image_repository.split("/", 1)[0]
     log = shlex.quote(f"s3://{s.video_bucket}/logs/{tag}/")
     return f"""#!/bin/bash
@@ -113,7 +134,7 @@ dnf install -y docker
 systemctl start docker
 aws ecr get-login-password --region {REGION} | docker login --username AWS --password-stdin {registry}
 docker pull {image}
-docker run --rm --name mesh-worker --network host \\
+docker run --rm --name mesh-worker --network host {docker_args} \\
   -e AWS_DEFAULT_REGION={REGION} -e MESH_IMAGE={image} -e LP_NUM_THREADS=1 \\
   -e MESH_DB_HOST={s.database_host} -e MESH_DB_SECRET_ARN={s.worker_database_secret_arn} \\
   {image} {command} --bucket {s.video_bucket}
@@ -123,6 +144,11 @@ instance=$(curl -s -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/
 aws s3 cp --region {REGION} /var/log/mesh-worker.log {log}$instance.log
 shutdown -h now
 """
+
+
+def check_procs(platform: Platform, procs: int) -> None:
+    if not 1 <= procs <= platform.max_procs:
+        raise SystemExit(f"{platform.instance_type} runs 1 to {platform.max_procs} worker processes, not {procs}; more run out of memory")
 
 
 def worker_command(run_id: str, procs: int) -> str:
@@ -147,8 +173,8 @@ def start(tag: str, platform: Platform, machines: int, command: str, minutes: in
         MaxCount=machines,
         IamInstanceProfile={"Arn": s.worker_profile_arn},
         SecurityGroupIds=[s.worker_security_group_id],
-        BlockDeviceMappings=[{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": ROOT_GB, "VolumeType": "gp3", "DeleteOnTermination": True}}],
-        UserData=user_data(s, tag, image, command, minutes),
+        BlockDeviceMappings=[{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": platform.root_gb, "VolumeType": "gp3", "DeleteOnTermination": True}}],
+        UserData=user_data(s, tag, image, command, minutes, platform.docker_args),
         InstanceInitiatedShutdownBehavior="terminate",
         InstanceMarketOptions={
             "MarketType": "spot",

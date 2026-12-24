@@ -65,7 +65,8 @@ def start_workers(conn, run_id: str, run: config.RunConfig, machines: int, procs
     limit = queue.load_budget(conn, run_id)
     if limit is None:
         raise SystemExit(f"{run_id} has no budget: set max_cost_usd in its config or pass --max-cost")
-    platform = aws.PLATFORMS[run.env]
+    platform = aws.platform(run)
+    aws.check_procs(platform, procs)
     ids, minutes = start_within_budget(conn, run_id, limit, platform, machines, aws.worker_command(run_id, procs))
     print(f"launched {len(ids)} {platform.instance_type} Spot machines for at most {minutes} min: {' '.join(ids)}")
 
@@ -195,10 +196,11 @@ def replay_on_fleet(jobs: list, out: Path, procs: int, max_cost: float | None) -
     from mesh import aws, budget, queue
     from mesh import replay as replaying
 
-    envs = {run.env for run, _ in jobs}
-    if len(envs) > 1:
-        raise SystemExit(f"replay --fleet runs one env per machine; these trials span {sorted(envs)}")
-    platform = aws.PLATFORMS[envs.pop()]
+    targets = {(run.env, run.device) for run, _ in jobs}
+    if len(targets) > 1:
+        raise SystemExit(f"replay --fleet runs one env and device per machine; these trials span {sorted(targets)}")
+    platform = aws.platform(jobs[0][0])
+    aws.check_procs(platform, procs)
     bucket = aws.stack().video_bucket
     s3 = boto3.client("s3", region_name=aws.REGION)
     started = datetime.now(timezone.utc)

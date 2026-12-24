@@ -1,15 +1,17 @@
 import dataclasses
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from mesh import config
-from mesh.trial import Episode, Outcome
+from mesh.trial import Episode, Outcome, Provenance, TrialKey, TrialRecord
 
 CONFIG = Path(__file__).parent.parent / "configs" / "transfer_cube.yaml"
-LIBERO = Path(__file__).parent.parent / "configs" / "libero_object.yaml"
+CONFIGS = Path(__file__).parent.parent / "configs"
+LIBERO = CONFIGS / "libero_object.yaml"
 needs_libero = pytest.mark.skipif(importlib.util.find_spec("libero") is None, reason="LIBERO runs only on Linux")
 
 
@@ -112,3 +114,55 @@ def test_libero_seed_replays_exactly_within_a_process():
     again = sim.run(3, video=None)
     assert first.action_sha256 == again.action_sha256
     assert first.action_sha256 != other.action_sha256
+
+
+def write_config(tmp_path, env="libero", device=None):
+    text = LIBERO.read_text().replace("env: libero", f"env: {env}")
+    path = tmp_path / "run.yaml"
+    path.write_text(text + (f"device: {device}\n" if device else ""))
+    return path
+
+
+def test_device_defaults_to_cpu_and_cuda_is_allowed_for_libero(tmp_path):
+    assert config.load(LIBERO).device == "cpu"
+    assert config.load(write_config(tmp_path, device="cuda")).device == "cuda"
+
+
+def test_unsupported_device_pairs_are_refused_naming_the_file(tmp_path):
+    for env, device in [("aloha", "cuda"), ("libero", "tpu")]:
+        path = write_config(tmp_path, env, device)
+        with pytest.raises(ValueError, match=f"{path}.*supports device"):
+            config.load(path)
+
+
+def test_cpu_hashes_are_unchanged_and_cuda_hashes_differ():
+    run = config.load(LIBERO)
+    assert run.variant_hash("A") == "97a8f4e12cd346e6"
+    assert run.variant_hash("W") == "6eb335f3c0fa71ca"
+    assert config.load(CONFIGS / "transfer_cube.yaml").variant_hash("A") == "8c7ffc2ed484861b"
+    cuda = dataclasses.replace(run, device="cuda")
+    assert cuda.variant_hash("A") != run.variant_hash("A")
+
+
+def test_gpu_config_is_a_cuda_libero_run_with_a_milder_delay():
+    run = config.load(CONFIGS / "libero_object_gpu.yaml")
+    assert (run.env, run.device) == ("libero", "cuda")
+    assert run.variants["W"].action_delay_steps == 4
+
+
+def test_stored_config_omits_device_only_for_cpu():
+    run = config.load(LIBERO)
+    assert "device" not in run.to_dict()
+    assert dataclasses.replace(run, device="cuda").to_dict()["device"] == "cuda"
+
+
+def test_provenance_omits_gpu_model_unless_set():
+    cpu = Provenance("c", "r", "h", "img", "cpu")
+    gpu = dataclasses.replace(cpu, gpu_model="NVIDIA L4")
+    assert "gpu_model" not in cpu.to_dict()
+    assert gpu.to_dict()["gpu_model"] == "NVIDIA L4"
+    for provenance in (cpu, gpu):
+        record = TrialRecord.from_error(TrialKey("r", "A", 0), provenance, 1.0, "boom")
+        raw = json.loads(record.to_json())
+        assert ("gpu_model" in raw["provenance"]) == (provenance.gpu_model is not None)
+        assert TrialRecord.from_dict(raw) == record

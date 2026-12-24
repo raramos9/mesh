@@ -1,0 +1,15 @@
+env: libero
+device: cuda
+task: libero_object
+episode_steps: 280
+seeds: {start: 0, count: 500}
+variants:
+  A:
+    checkpoint: lerobot/smolvla_libero
+    revision: main
+    n_action_steps: 10
+  W:
+    checkpoint: lerobot/smolvla_libero
+    revision: main
+    n_action_steps: 10
+    action_delay_steps: 4

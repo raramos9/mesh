@@ -115,3 +115,17 @@ def test_runs_stored_before_env_existed_load_as_aloha():
     raw = dataclasses.asdict(run)
     del raw["env"]
     assert queue._parse_run(raw) == run
+
+
+def test_stored_config_omits_device_for_cpu_and_keeps_it_for_cuda():
+    conn = queue.connect(DB)
+    cpu = config.load(CONFIG)
+    gpu = dataclasses.replace(cpu, env="libero", device="cuda")
+    ids = {"cpu": f"cpu-{uuid.uuid4().hex[:8]}", "gpu": f"gpu-{uuid.uuid4().hex[:8]}"}
+    queue.expand(conn, ids["cpu"], cpu)
+    queue.expand(conn, ids["gpu"], gpu)
+    stored = {k: conn.execute("SELECT config FROM runs WHERE run_id = %s", (v,)).fetchone()[0] for k, v in ids.items()}
+    assert "device" not in stored["cpu"] and stored["gpu"]["device"] == "cuda"
+    assert queue.load_run(conn, ids["cpu"]) == cpu and queue.load_run(conn, ids["gpu"]) == gpu
+    queue.expand(conn, ids["cpu"], dataclasses.replace(cpu, seed_count=cpu.seed_count + 1))
+    assert "device" not in conn.execute("SELECT config FROM runs WHERE run_id = %s", (ids["cpu"],)).fetchone()[0]

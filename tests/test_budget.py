@@ -10,7 +10,7 @@ from mesh import aws, budget, cli, config, queue
 
 DB = os.environ.get("MESH_TEST_DB")
 CONFIG = Path(__file__).parent.parent / "configs" / "transfer_cube.yaml"
-HOURLY = aws.PLATFORMS["libero"].hourly_usd
+HOURLY = aws.PLATFORMS[("libero", "cpu")].hourly_usd
 needs_db = pytest.mark.skipif(not DB, reason="set MESH_TEST_DB to a disposable Postgres")
 
 
@@ -89,7 +89,7 @@ def test_failed_machine_start_gives_the_money_back(conn, monkeypatch):
 
     monkeypatch.setattr(aws, "start", refuse)
     with pytest.raises(RuntimeError):
-        cli.start_within_budget(conn, t, 5.0, aws.PLATFORMS["libero"], 2, "worker")
+        cli.start_within_budget(conn, t, 5.0, aws.PLATFORMS[("libero", "cpu")], 2, "worker")
     assert budget.ledger(conn, t, 5.0).reserved_usd == 0
 
 
@@ -97,7 +97,7 @@ def test_failed_machine_start_gives_the_money_back(conn, monkeypatch):
 def test_started_machines_stay_charged(conn, monkeypatch):
     t = tag()
     monkeypatch.setattr(aws, "start", lambda *_args: ["i-1", "i-2"])
-    ids, minutes = cli.start_within_budget(conn, t, 5.0, aws.PLATFORMS["libero"], 2, "worker")
+    ids, minutes = cli.start_within_budget(conn, t, 5.0, aws.PLATFORMS[("libero", "cpu")], 2, "worker")
     assert ids == ["i-1", "i-2"] and minutes == aws.MAX_MINUTES
     row = conn.execute("SELECT instance_ids FROM launches WHERE tag = %s", (t,)).fetchone()
     assert row[0] == ["i-1", "i-2"]
@@ -114,7 +114,7 @@ def test_budget_lives_outside_the_config_workers_read(conn):
     queue.set_budget(conn, rid, 4.0)
     assert queue.load_budget(conn, rid) == 4.0
     stored = conn.execute("SELECT config FROM runs WHERE run_id = %s", (rid,)).fetchone()[0]
-    assert set(stored) == {f.name for f in dataclasses.fields(config.RunConfig)}
+    assert set(stored) == {f.name for f in dataclasses.fields(config.RunConfig)} - {"device"}
     assert queue.load_run(conn, rid) == run
 
 

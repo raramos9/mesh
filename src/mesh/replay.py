@@ -35,7 +35,9 @@ class Replay:
     video: str | None
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=2)
+        raw = asdict(self)
+        raw["provenance"] = self.provenance.to_dict()
+        return json.dumps(raw, indent=2)
 
     def line(self) -> str:
         cpu = "" if self.provenance.cpu_model == self.recorded_cpu_model else (

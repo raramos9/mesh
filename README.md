@@ -16,7 +16,7 @@ A policy is the model that controls the robot. It reads camera images and joint 
 | env | tasks | trial | success | workers |
 |---|---|---|---|---|
 | `aloha` | `AlohaTransferCube-v0` | seed | reward reaches stage 4 | c7g.xlarge (Graviton, ARM) |
-| `libero` | a LIBERO suite, e.g. `libero_object` | seed → task and starting layout | LIBERO's success flag | c7i.2xlarge (x86) |
+| `libero` | a LIBERO suite, e.g. `libero_object` | seed → task and starting layout | LIBERO's success flag | c7i.2xlarge (x86), or g6.xlarge (NVIDIA L4) with `device: cuda` |
 
 For LIBERO, seed `s` runs task `s mod n` at starting layout `s ÷ n`, where `n` is the number of tasks in the suite. With 10 tasks and 50 layouts per task, seeds 0 to 499 cover every task and layout once. LIBERO only installs on Linux, so LIBERO trials run in the x86 worker image, never on a Mac.
 
@@ -51,6 +51,9 @@ Configs in `configs/`:
 - `weakened.yaml` compares ACT against itself with a 240 ms action delay.
 - `short.yaml` is a 20-seed, 50-step ALOHA config for tests.
 - `libero_object.yaml` compares SmolVLA against itself with an action delay on `libero_object`.
+- `libero_object_gpu.yaml` is the same comparison on a GPU, with a milder 4-step delay.
+
+`device` is `cpu` or `cuda` and defaults to `cpu`. `device: cuda` is only valid for `libero`. It runs on g6.xlarge Spot machines (NVIDIA L4) with EGL rendering and needs a `libero-cuda-rN` worker image. A g6.xlarge fits at most 3 worker processes (each holds about 3.4 GB of memory), and launches with more are refused. A GPU run never shares a config hash with a CPU run, and its records name the GPU model. Actions from the same seed repeat exactly across GPU processes and machines, but not across CPU and GPU.
 
 ## Commands
 
@@ -80,6 +83,9 @@ Worker images are tagged by env, and launches pick the newest image with the env
 docker build -t mesh-worker:aloha-rN .
 docker buildx build --platform linux/amd64 --load -t mesh-worker:libero-rN \
   --build-arg 'EXTRAS=[libero]' \
+  --build-arg 'PREFETCH=lerobot/smolvla_libero@<commit> HuggingFaceTB/SmolVLM2-500M-Video-Instruct@<commit>' .
+docker buildx build --platform linux/amd64 --load -t mesh-worker:libero-cuda-rN \
+  --build-arg 'EXTRAS=[libero]' --build-arg TORCH_BACKEND=cu132 --build-arg GL=egl \
   --build-arg 'PREFETCH=lerobot/smolvla_libero@<commit> HuggingFaceTB/SmolVLM2-500M-Video-Instruct@<commit>' .
 docker tag mesh-worker:aloha-rN $REPO:aloha-rN && docker push $REPO:aloha-rN
 ```
