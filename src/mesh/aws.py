@@ -99,9 +99,11 @@ def latest_image(s: Stack, platform: Platform) -> str:
     return f"{s.image_repository}@{newest['imageDigest']}"
 
 
-def user_data(s: Stack, image: str, command: str) -> str:
+def user_data(s: Stack, tag: str, image: str, command: str) -> str:
     registry = s.image_repository.split("/", 1)[0]
+    log = shlex.quote(f"s3://{s.video_bucket}/logs/{tag}/")
     return f"""#!/bin/bash
+exec > /var/log/mesh-worker.log 2>&1
 shutdown -h +{MAX_MINUTES}
 dnf install -y docker
 systemctl start docker
@@ -110,8 +112,11 @@ docker pull {image}
 docker run --rm --network host \\
   -e AWS_DEFAULT_REGION={REGION} -e MESH_IMAGE={image} -e LP_NUM_THREADS=1 \\
   -e MESH_DB_HOST={s.database_host} -e MESH_DB_SECRET_ARN={s.worker_database_secret_arn} \\
-  {image} {command} --bucket {s.video_bucket} \\
-  > /var/log/mesh-worker.log 2>&1
+  {image} {command} --bucket {s.video_bucket}
+echo "worker exited with $?"
+token=$(curl -s -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" http://169.254.169.254/latest/api/token)
+instance=$(curl -s -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+aws s3 cp --region {REGION} /var/log/mesh-worker.log {log}$instance.log
 shutdown -h now
 """
 
@@ -139,7 +144,7 @@ def start(tag: str, platform: Platform, machines: int, command: str) -> list[str
         IamInstanceProfile={"Arn": s.worker_profile_arn},
         SecurityGroupIds=[s.worker_security_group_id],
         BlockDeviceMappings=[{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": 40, "VolumeType": "gp3", "DeleteOnTermination": True}}],
-        UserData=user_data(s, image, command),
+        UserData=user_data(s, tag, image, command),
         InstanceInitiatedShutdownBehavior="terminate",
         InstanceMarketOptions={
             "MarketType": "spot",
