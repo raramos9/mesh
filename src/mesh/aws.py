@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import boto3
+from botocore.exceptions import ClientError
 
 REGION = "us-east-1"
 STACK = "mesh"
@@ -139,6 +140,7 @@ docker run --rm --name mesh-worker --network host {docker_args} \\
   -e MESH_DB_HOST={s.database_host} -e MESH_DB_SECRET_ARN={s.worker_database_secret_arn} \\
   {image} {command} --bucket {s.video_bucket}
 echo "worker exited with $?"
+dmesg -T | grep -iE "out of memory|killed process" || true
 token=$(curl -s -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" http://169.254.169.254/latest/api/token)
 instance=$(curl -s -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
 aws s3 cp --region {REGION} /var/log/mesh-worker.log {log}$instance.log
@@ -166,7 +168,10 @@ def start(tag: str, platform: Platform, machines: int, command: str, minutes: in
     image = latest_image(s, platform)
     ami = boto3.client("ssm", region_name=REGION).get_parameter(Name=platform.ami_parameter)["Parameter"]["Value"]
     ec2 = boto3.client("ec2", region_name=REGION)
-    reply = ec2.run_instances(
+    subnets = ec2.describe_subnets(Filters=[{"Name": "default-for-az", "Values": ["true"]}])["Subnets"]
+    reply = run_in_any_zone(
+        ec2,
+        [subnet["SubnetId"] for subnet in sorted(subnets, key=lambda subnet: subnet["AvailabilityZone"])],
         ImageId=ami,
         InstanceType=platform.instance_type,
         MinCount=machines,
@@ -186,6 +191,19 @@ def start(tag: str, platform: Platform, machines: int, command: str, minutes: in
         ],
     )
     return [i["InstanceId"] for i in reply["Instances"]]
+
+
+NO_CAPACITY = {"InsufficientInstanceCapacity", "Unsupported"}
+
+
+def run_in_any_zone(ec2, subnet_ids: list[str], **params) -> dict:
+    for subnet_id in subnet_ids:
+        try:
+            return ec2.run_instances(SubnetId=subnet_id, **params)
+        except ClientError as e:
+            if e.response["Error"]["Code"] not in NO_CAPACITY or subnet_id == subnet_ids[-1]:
+                raise
+    raise ValueError("no subnets to launch in")
 
 
 def instances(run_id: str) -> list[dict]:

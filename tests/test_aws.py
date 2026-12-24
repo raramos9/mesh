@@ -50,6 +50,38 @@ def test_only_cuda_workers_get_gpus():
     assert "NVIDIA_DRIVER_CAPABILITIES=all" in aws.user_data(STACK, "t", "i", "w", 1, aws.PLATFORMS[("libero", "cuda")].docker_args)
 
 
+class FakeEC2:
+    def __init__(self, *codes: str):
+        self.codes, self.subnets = list(codes), []
+
+    def run_instances(self, SubnetId: str, **params):
+        from botocore.exceptions import ClientError
+
+        self.subnets.append(SubnetId)
+        if self.codes:
+            raise ClientError({"Error": {"Code": self.codes.pop(0), "Message": ""}}, "RunInstances")
+        return {"Instances": [{"InstanceId": f"i-{SubnetId}"}]}
+
+
+def test_launch_moves_to_the_next_zone_only_when_capacity_is_missing():
+    import pytest
+    from botocore.exceptions import ClientError
+
+    ec2 = FakeEC2("InsufficientInstanceCapacity", "Unsupported")
+    assert aws.run_in_any_zone(ec2, ["a", "b", "c"], ImageId="x")["Instances"][0]["InstanceId"] == "i-c"
+    assert ec2.subnets == ["a", "b", "c"]
+
+    quota = FakeEC2("MaxSpotInstanceCountExceeded")
+    with pytest.raises(ClientError):
+        aws.run_in_any_zone(quota, ["a", "b"], ImageId="x")
+    assert quota.subnets == ["a"]
+
+    full = FakeEC2("InsufficientInstanceCapacity", "InsufficientInstanceCapacity")
+    with pytest.raises(ClientError):
+        aws.run_in_any_zone(full, ["a", "b"], ImageId="x")
+    assert full.subnets == ["a", "b"]
+
+
 def test_gpu_machines_refuse_more_processes_than_fit_in_memory():
     import pytest
 
