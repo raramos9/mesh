@@ -52,23 +52,50 @@ def compare(args: argparse.Namespace) -> None:
     queue.init(conn, aws.worker_password())
     total = queue.expand(conn, args.run_id, run)
     print(f"{args.run_id}: {total} trials queued")
+    limit = args.max_cost if args.max_cost is not None else config.max_cost_usd(args.config)
+    if limit is not None:
+        queue.set_budget(conn, args.run_id, limit)
     if args.machines:
-        start_workers(args.run_id, run.env, args.machines, args.procs)
+        start_workers(conn, args.run_id, run, args.machines, args.procs)
 
 
-def start_workers(run_id: str, env: str, machines: int, procs: int) -> None:
-    from mesh import aws
+def start_workers(conn, run_id: str, run: config.RunConfig, machines: int, procs: int) -> None:
+    from mesh import aws, queue
 
-    platform = aws.PLATFORMS[env]
-    ids = aws.launch(run_id, platform, machines, procs)
-    print(f"launched {len(ids)} {platform.instance_type} Spot machines: {' '.join(ids)}")
+    limit = queue.load_budget(conn, run_id)
+    if limit is None:
+        raise SystemExit(f"{run_id} has no budget: set max_cost_usd in its config or pass --max-cost")
+    platform = aws.PLATFORMS[run.env]
+    ids, minutes = start_within_budget(conn, run_id, limit, platform, machines, aws.worker_command(run_id, procs))
+    print(f"launched {len(ids)} {platform.instance_type} Spot machines for at most {minutes} min: {' '.join(ids)}")
+
+
+def start_within_budget(conn, tag: str, budget_usd: float, platform, machines: int, command: str) -> tuple[list[str], int]:
+    from mesh import aws, budget
+
+    try:
+        reservation = budget.reserve(conn, tag, budget_usd, platform.hourly_usd, machines, aws.MAX_MINUTES)
+    except budget.OverBudget as refusal:
+        raise SystemExit(f"launch refused: {refusal}")
+    try:
+        ids = aws.start(tag, platform, machines, command, reservation.minutes)
+    except BaseException:
+        budget.release(conn, reservation)
+        raise
+    budget.attach(conn, reservation, ids)
+    print(budget.ledger(conn, tag, budget_usd).line())
+    return ids, reservation.minutes
 
 
 def launch(args: argparse.Namespace) -> None:
     from mesh import aws, queue
 
-    run = queue.load_run(queue.connect(aws.resolve_database_url()), args.run_id)
-    start_workers(args.run_id, run.env, args.machines, args.procs)
+    conn = queue.connect(aws.resolve_database_url())
+    queue.init(conn)
+    run = queue.load_run(conn, args.run_id)
+    if args.max_cost is not None:
+        queue.set_budget(conn, args.run_id, args.max_cost)
+    start_workers(conn, args.run_id, run, args.machines, args.procs)
 
 
 def run_worker(db_url: str, args: argparse.Namespace) -> None:
@@ -158,14 +185,14 @@ def replay_jobs(jobs: list, out: Path, video: bool, bucket: str | None) -> list:
     return results
 
 
-def replay_on_fleet(jobs: list, out: Path, procs: int) -> list:
+def replay_on_fleet(jobs: list, out: Path, procs: int, max_cost: float | None) -> list:
     import json
     from datetime import datetime, timezone
 
     import boto3
     from botocore.exceptions import ClientError
 
-    from mesh import aws
+    from mesh import aws, budget, queue
     from mesh import replay as replaying
 
     envs = {run.env for run, _ in jobs}
@@ -176,11 +203,15 @@ def replay_on_fleet(jobs: list, out: Path, procs: int) -> list:
     s3 = boto3.client("s3", region_name=aws.REGION)
     started = datetime.now(timezone.utc)
     tag = f"replay-{started:%Y%m%d-%H%M%S}"
-    ids = aws.launch_replay(tag, platform, [record.key.id for _, record in jobs], procs)
+    conn = queue.connect(aws.resolve_database_url())
+    queue.init(conn)
+    limit = max_cost if max_cost is not None else budget.cost(1, platform.hourly_usd, aws.MAX_MINUTES)
+    command = aws.replay_command([record.key.id for _, record in jobs], procs)
+    ids, minutes = start_within_budget(conn, tag, limit, platform, 1, command)
     print(f"launched {platform.instance_type} Spot machine {' '.join(ids)} as {tag}; waiting for {len(jobs)} replays")
     pending = sorted((record.key for _, record in jobs), key=lambda k: (k.seed, k.variant))
     results = []
-    deadline = time.monotonic() + aws.MAX_MINUTES * 60
+    deadline = time.monotonic() + (minutes + budget.BOOT_AND_SHUTDOWN_MINUTES) * 60
     while pending:
         stopped = all(i["State"]["Name"] in ("shutting-down", "terminated") for i in aws.instances(tag))
         for key in list(pending):
@@ -237,7 +268,7 @@ def replay(args: argparse.Namespace) -> None:
 
     procs = min(args.procs, len(jobs))
     if args.fleet:
-        results = replay_on_fleet(jobs, args.out, procs)
+        results = replay_on_fleet(jobs, args.out, procs, args.max_cost)
     elif procs == 1:
         results = replay_jobs(jobs, args.out, not args.no_video, args.bucket)
     else:
@@ -270,11 +301,13 @@ def browse(args: argparse.Namespace) -> None:
 
 
 def status(args: argparse.Namespace) -> None:
-    from mesh import aws, queue
+    from mesh import aws, budget, queue
 
     conn = queue.connect(aws.resolve_database_url())
     for state, outcome, count in queue.status(conn, args.run_id):
         print(f"{state:<9} {outcome or '':<13} {count}")
+    queue.init(conn)
+    print(budget.ledger(conn, args.run_id, queue.load_budget(conn, args.run_id)).line())
 
 
 def main() -> None:
@@ -296,12 +329,14 @@ def main() -> None:
     p.add_argument("--trials", type=int, help="seeds per variant, overriding the config")
     p.add_argument("--machines", type=int, default=0)
     p.add_argument("--procs", type=int, default=1, help="worker processes per machine")
+    p.add_argument("--max-cost", type=float, help="run budget in USD, overriding the config")
     p.set_defaults(func=compare)
 
     p = sub.add_parser("launch", help="start more Spot machines for a queued run")
     p.add_argument("--run-id", required=True)
     p.add_argument("--machines", type=int, required=True)
     p.add_argument("--procs", type=int, default=1)
+    p.add_argument("--max-cost", type=float, help="set or change the run budget in USD")
     p.set_defaults(func=launch)
 
     p = sub.add_parser("worker", help="claim and run trials until the run is finished")
@@ -332,6 +367,7 @@ def main() -> None:
     p.add_argument("--no-video", action="store_true")
     p.add_argument("--bucket", help="also upload each replay's video and verdict here")
     p.add_argument("--fleet", action="store_true", help="replay on one Spot machine of the recording CPU type")
+    p.add_argument("--max-cost", type=float, help="USD cap for the --fleet machine (default: its longest life)")
     p.set_defaults(func=replay)
 
     p = sub.add_parser("browse", help="open a local page to filter trials and watch their videos")

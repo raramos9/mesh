@@ -21,12 +21,15 @@ class Platform:
     instance_type: str
     ami_parameter: str
     image_tag: str
+    hourly_usd: float
 
 
 AMI = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-"
+ROOT_GB = 40
+GP3_USD_PER_GB_HOUR = 0.08 / 730
 PLATFORMS = {
-    "aloha": Platform("c7g.xlarge", AMI + "arm64", "aloha"),
-    "libero": Platform("c7i.2xlarge", AMI + "x86_64", "libero"),
+    "aloha": Platform("c7g.xlarge", AMI + "arm64", "aloha", 0.145 + ROOT_GB * GP3_USD_PER_GB_HOUR),
+    "libero": Platform("c7i.2xlarge", AMI + "x86_64", "libero", 0.357 + ROOT_GB * GP3_USD_PER_GB_HOUR),
 }
 
 
@@ -99,17 +102,18 @@ def latest_image(s: Stack, platform: Platform) -> str:
     return f"{s.image_repository}@{newest['imageDigest']}"
 
 
-def user_data(s: Stack, tag: str, image: str, command: str) -> str:
+def user_data(s: Stack, tag: str, image: str, command: str, minutes: int) -> str:
     registry = s.image_repository.split("/", 1)[0]
     log = shlex.quote(f"s3://{s.video_bucket}/logs/{tag}/")
     return f"""#!/bin/bash
 exec > /var/log/mesh-worker.log 2>&1
-shutdown -h +{MAX_MINUTES}
+shutdown -h +{minutes + 2}
+(sleep {minutes * 60}; docker stop --time 30 mesh-worker) &
 dnf install -y docker
 systemctl start docker
 aws ecr get-login-password --region {REGION} | docker login --username AWS --password-stdin {registry}
 docker pull {image}
-docker run --rm --network host \\
+docker run --rm --name mesh-worker --network host \\
   -e AWS_DEFAULT_REGION={REGION} -e MESH_IMAGE={image} -e LP_NUM_THREADS=1 \\
   -e MESH_DB_HOST={s.database_host} -e MESH_DB_SECRET_ARN={s.worker_database_secret_arn} \\
   {image} {command} --bucket {s.video_bucket}
@@ -121,15 +125,15 @@ shutdown -h now
 """
 
 
-def launch(run_id: str, platform: Platform, machines: int, procs: int) -> list[str]:
-    return start(run_id, platform, machines, f"worker --run-id {shlex.quote(run_id)} --procs {procs}")
+def worker_command(run_id: str, procs: int) -> str:
+    return f"worker --run-id {shlex.quote(run_id)} --procs {procs}"
 
 
-def launch_replay(tag: str, platform: Platform, trial_ids: list[str], procs: int) -> list[str]:
-    return start(tag, platform, 1, shlex.join(["replay", *trial_ids, "--procs", str(procs)]))
+def replay_command(trial_ids: list[str], procs: int) -> str:
+    return shlex.join(["replay", *trial_ids, "--procs", str(procs)])
 
 
-def start(tag: str, platform: Platform, machines: int, command: str) -> list[str]:
+def start(tag: str, platform: Platform, machines: int, command: str, minutes: int) -> list[str]:
     if not 1 <= machines <= MAX_MACHINES:
         raise ValueError(f"machines must be between 1 and {MAX_MACHINES}")
     s = stack()
@@ -143,8 +147,8 @@ def start(tag: str, platform: Platform, machines: int, command: str) -> list[str
         MaxCount=machines,
         IamInstanceProfile={"Arn": s.worker_profile_arn},
         SecurityGroupIds=[s.worker_security_group_id],
-        BlockDeviceMappings=[{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": 40, "VolumeType": "gp3", "DeleteOnTermination": True}}],
-        UserData=user_data(s, tag, image, command),
+        BlockDeviceMappings=[{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": ROOT_GB, "VolumeType": "gp3", "DeleteOnTermination": True}}],
+        UserData=user_data(s, tag, image, command, minutes),
         InstanceInitiatedShutdownBehavior="terminate",
         InstanceMarketOptions={
             "MarketType": "spot",

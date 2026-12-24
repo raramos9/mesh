@@ -75,3 +75,8 @@ def load(path: Path) -> RunConfig:
         variants=variants,
         env=env,
     )
+
+
+def max_cost_usd(path: Path) -> float | None:
+    raw = yaml.safe_load(path.read_text())
+    return float(raw["max_cost_usd"]) if "max_cost_usd" in raw else None

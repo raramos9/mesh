@@ -33,6 +33,18 @@ CREATE TABLE IF NOT EXISTS trials (
     finished_by text,
     PRIMARY KEY (run_id, variant, seed)
 );
+CREATE TABLE IF NOT EXISTS launches (
+    id bigserial PRIMARY KEY,
+    tag text NOT NULL,
+    machines int NOT NULL,
+    hourly_usd numeric NOT NULL,
+    minutes int NOT NULL,
+    cost_usd numeric NOT NULL,
+    instance_ids text[],
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS launches_tag ON launches (tag);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS max_cost_usd numeric;
 """
 
 
@@ -86,6 +98,15 @@ def _parse_run(raw: dict) -> RunConfig:
 
 def load_run(conn: psycopg.Connection, run_id: str) -> RunConfig:
     return _parse_run(conn.execute("SELECT config FROM runs WHERE run_id = %s", (run_id,)).fetchone()[0])
+
+
+def set_budget(conn: psycopg.Connection, run_id: str, usd: float) -> None:
+    conn.execute("UPDATE runs SET max_cost_usd = %s WHERE run_id = %s", (usd, run_id))
+
+
+def load_budget(conn: psycopg.Connection, run_id: str) -> float | None:
+    row = conn.execute("SELECT max_cost_usd::float8 FROM runs WHERE run_id = %s", (run_id,)).fetchone()
+    return row[0] if row else None
 
 
 def load_record(conn: psycopg.Connection, key: TrialKey) -> TrialRecord | None:

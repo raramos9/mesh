@@ -56,9 +56,9 @@ Configs in `configs/`:
 
 ```sh
 mesh trial CONFIG --variant A --seed 0 1 2       # run trials locally, one JSON record and MP4 each
-mesh compare CONFIG --run-id R --machines 4 --procs 4   # queue a run and launch Spot workers
+mesh compare CONFIG --run-id R --machines 4 --procs 4 --max-cost 10   # queue a run and launch Spot workers
 mesh launch --run-id R --machines 2 --procs 4    # add workers to a queued run
-mesh status --run-id R                           # count trials by state and outcome
+mesh status --run-id R                           # count trials by state and outcome, and show spend
 mesh verify --run-id R                           # check every trial ended with exactly one kept result
 mesh report --run-id R                           # success rates, difference and 95% interval
 mesh replay R/A/17 --fleet                       # rerun trials on the recording CPU type and compare hashes
@@ -67,6 +67,8 @@ mesh browse                                      # local page to filter trials a
 ```
 
 `mesh compare` picks the machine type and worker image from the config's env. Workers shut themselves down when the run has no trials left, or after 150 minutes at most.
+
+Every run needs a budget in USD, set with `max_cost_usd` in its config or `--max-cost`. `mesh launch --max-cost` changes it. Before any machine starts, mesh reserves its worst case: the on-demand price plus its disk, for its whole life plus 5 minutes to boot and shut down. Spot is never billed above on-demand, so real spend stays under the reservation. When the budget is nearly gone, new machines get a shorter life and shut themselves down early. A launch is refused once less than 10 minutes of machine time is left. The cap covers machines only, not the shared database or storage. `replay --fleet` caps its machine the same way, at one full machine life unless `--max-cost` says otherwise.
 
 ## AWS setup
 
