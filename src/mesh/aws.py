@@ -11,11 +11,23 @@ import boto3
 
 REGION = "us-east-1"
 STACK = "mesh"
-INSTANCE_TYPE = "c7g.xlarge"
-AMI_PARAMETER = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
 MAX_MACHINES = 8
 MAX_MINUTES = 150
 RDS_CA = Path(__file__).with_name("rds-ca.pem")
+
+
+@dataclass(frozen=True)
+class Platform:
+    instance_type: str
+    ami_parameter: str
+    image_tag: str
+
+
+AMI = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-"
+PLATFORMS = {
+    "aloha": Platform("c7g.xlarge", AMI + "arm64", "aloha"),
+    "libero": Platform("c7i.2xlarge", AMI + "x86_64", "libero"),
+}
 
 
 @dataclass(frozen=True)
@@ -73,10 +85,16 @@ def worker_password() -> str | None:
     return credentials(stack().worker_database_secret_arn)[1]
 
 
-def latest_image(s: Stack) -> str:
+def latest_image(s: Stack, platform: Platform) -> str:
     ecr = boto3.client("ecr", region_name=REGION)
     name = s.image_repository.split("/", 1)[1]
-    images = ecr.describe_images(repositoryName=name, filter={"tagStatus": "TAGGED"})["imageDetails"]
+    pages = ecr.get_paginator("describe_images").paginate(repositoryName=name, filter={"tagStatus": "TAGGED"})
+    images = [
+        i for page in pages for i in page["imageDetails"]
+        if any(tag.startswith(f"{platform.image_tag}-") for tag in i.get("imageTags", []))
+    ]
+    if not images:
+        raise RuntimeError(f"no image tagged {platform.image_tag}-* in {s.image_repository}")
     newest = max(images, key=lambda i: i["imagePushedAt"])
     return f"{s.image_repository}@{newest['imageDigest']}"
 
@@ -98,28 +116,29 @@ shutdown -h now
 """
 
 
-def launch(run_id: str, machines: int, procs: int) -> list[str]:
-    return start(run_id, machines, f"worker --run-id {shlex.quote(run_id)} --procs {procs}")
+def launch(run_id: str, platform: Platform, machines: int, procs: int) -> list[str]:
+    return start(run_id, platform, machines, f"worker --run-id {shlex.quote(run_id)} --procs {procs}")
 
 
-def launch_replay(tag: str, trial_ids: list[str], procs: int) -> list[str]:
-    return start(tag, 1, shlex.join(["replay", *trial_ids, "--procs", str(procs)]))
+def launch_replay(tag: str, platform: Platform, trial_ids: list[str], procs: int) -> list[str]:
+    return start(tag, platform, 1, shlex.join(["replay", *trial_ids, "--procs", str(procs)]))
 
 
-def start(tag: str, machines: int, command: str) -> list[str]:
+def start(tag: str, platform: Platform, machines: int, command: str) -> list[str]:
     if not 1 <= machines <= MAX_MACHINES:
         raise ValueError(f"machines must be between 1 and {MAX_MACHINES}")
     s = stack()
-    image = latest_image(s)
-    ami = boto3.client("ssm", region_name=REGION).get_parameter(Name=AMI_PARAMETER)["Parameter"]["Value"]
+    image = latest_image(s, platform)
+    ami = boto3.client("ssm", region_name=REGION).get_parameter(Name=platform.ami_parameter)["Parameter"]["Value"]
     ec2 = boto3.client("ec2", region_name=REGION)
     reply = ec2.run_instances(
         ImageId=ami,
-        InstanceType=INSTANCE_TYPE,
+        InstanceType=platform.instance_type,
         MinCount=machines,
         MaxCount=machines,
         IamInstanceProfile={"Arn": s.worker_profile_arn},
         SecurityGroupIds=[s.worker_security_group_id],
+        BlockDeviceMappings=[{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": 40, "VolumeType": "gp3", "DeleteOnTermination": True}}],
         UserData=user_data(s, image, command),
         InstanceInitiatedShutdownBehavior="terminate",
         InstanceMarketOptions={

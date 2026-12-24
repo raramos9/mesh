@@ -53,14 +53,22 @@ def compare(args: argparse.Namespace) -> None:
     total = queue.expand(conn, args.run_id, run)
     print(f"{args.run_id}: {total} trials queued")
     if args.machines:
-        launch(args)
+        start_workers(args.run_id, run.env, args.machines, args.procs)
+
+
+def start_workers(run_id: str, env: str, machines: int, procs: int) -> None:
+    from mesh import aws
+
+    platform = aws.PLATFORMS[env]
+    ids = aws.launch(run_id, platform, machines, procs)
+    print(f"launched {len(ids)} {platform.instance_type} Spot machines: {' '.join(ids)}")
 
 
 def launch(args: argparse.Namespace) -> None:
-    from mesh import aws
+    from mesh import aws, queue
 
-    ids = aws.launch(args.run_id, args.machines, args.procs)
-    print(f"launched {len(ids)} {aws.INSTANCE_TYPE} Spot machines: {' '.join(ids)}")
+    run = queue.load_run(queue.connect(aws.resolve_database_url()), args.run_id)
+    start_workers(args.run_id, run.env, args.machines, args.procs)
 
 
 def run_worker(db_url: str, args: argparse.Namespace) -> None:
@@ -157,12 +165,16 @@ def replay_on_fleet(jobs: list, out: Path, procs: int) -> list:
     from mesh import aws
     from mesh import replay as replaying
 
+    envs = {run.env for run, _ in jobs}
+    if len(envs) > 1:
+        raise SystemExit(f"replay --fleet runs one env per machine; these trials span {sorted(envs)}")
+    platform = aws.PLATFORMS[envs.pop()]
     bucket = aws.stack().video_bucket
     s3 = boto3.client("s3", region_name=aws.REGION)
     started = datetime.now(timezone.utc)
     tag = f"replay-{started:%Y%m%d-%H%M%S}"
-    ids = aws.launch_replay(tag, [record.key.id for _, record in jobs], procs)
-    print(f"launched {aws.INSTANCE_TYPE} Spot machine {' '.join(ids)} as {tag}; waiting for {len(jobs)} replays")
+    ids = aws.launch_replay(tag, platform, [record.key.id for _, record in jobs], procs)
+    print(f"launched {platform.instance_type} Spot machine {' '.join(ids)} as {tag}; waiting for {len(jobs)} replays")
     pending = sorted((record.key for _, record in jobs), key=lambda k: (k.seed, k.variant))
     results = []
     deadline = time.monotonic() + aws.MAX_MINUTES * 60

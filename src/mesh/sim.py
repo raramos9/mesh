@@ -10,14 +10,20 @@ import numpy as np
 import torch
 from huggingface_hub import HfApi
 from lerobot.configs.policies import PreTrainedConfig
-from lerobot.envs import descriptor_features, make_env, make_env_pre_post_processors, validate_checkpoint
-from lerobot.envs.configs import AlohaEnvConfig
+from lerobot.envs import (
+    descriptor_features,
+    make_env,
+    make_env_pre_post_processors,
+    make_task_env,
+    validate_checkpoint,
+)
+from lerobot.envs.configs import AlohaEnvConfig, LiberoEnvConfig
 from lerobot.policies import make_policy, make_pre_post_processors
 from lerobot.scripts.lerobot_eval import rollout
 from lerobot.utils.io_utils import write_video
 from lerobot.utils.random_utils import set_seed
 
-from mesh.config import RunConfig
+from mesh.config import RunConfig, libero_case
 from mesh.trial import Episode, Provenance
 
 
@@ -32,6 +38,15 @@ def cpu_model() -> str:
     if "model name" in fields:
         return fields["model name"]
     return f"arm implementer {fields.get('CPU implementer', '?')} part {fields.get('CPU part', '?')}"
+
+
+RENAME_MAP = {
+    "aloha": {},
+    "libero": {
+        "observation.images.image": "observation.images.camera1",
+        "observation.images.image2": "observation.images.camera2",
+    },
+}
 
 
 class DelayedActions:
@@ -65,7 +80,7 @@ class Sim:
             cpu_model=cpu_model(),
         )
 
-        env_cfg = AlohaEnvConfig(task=run.task, episode_length=run.episode_steps)
+        rename_map = RENAME_MAP[run.env]
         policy_cfg = PreTrainedConfig.from_pretrained(
             variant.checkpoint,
             revision=revision,
@@ -74,19 +89,30 @@ class Sim:
         policy_cfg.pretrained_path = Path(variant.checkpoint)
         policy_cfg.device = "cpu"
 
-        envs = make_env(env_cfg, n_envs=1)
-        self.env = next(env for tasks in envs.values() for env in tasks.values())
-        if variant.action_delay_steps:
-            self.env = DelayedActions(self.env, variant.action_delay_steps)
+        self.run_config, self.delay = run, variant.action_delay_steps
+        if run.env == "libero":
+            env_cfg = LiberoEnvConfig(task=run.task, episode_length=run.episode_steps)
+            first = make_task_env(env_cfg, run.task)
+            self.task_ids = first.tasks[run.task]
+            descriptor = first.descriptor
+            first.close()
+            self.env = None
+        else:
+            env_cfg = AlohaEnvConfig(task=run.task, episode_length=run.episode_steps)
+            envs = make_env(env_cfg, n_envs=1)
+            self.env = next(env for tasks in envs.values() for env in tasks.values())
+            if self.delay:
+                self.env = DelayedActions(self.env, self.delay)
+            descriptor = getattr(self.env, "descriptor", None)
+        self.env_cfg = env_cfg
         self.env_pre, self.env_post = make_env_pre_post_processors(env_cfg=env_cfg, policy_cfg=policy_cfg)
-        descriptor = getattr(self.env, "descriptor", None)
         if descriptor is not None:
             env_cfg.features = descriptor_features(descriptor)
             validate_checkpoint(
-                descriptor, policy_cfg, {}, env_preprocessor=self.env_pre, env_postprocessor=self.env_post
+                descriptor, policy_cfg, rename_map, env_preprocessor=self.env_pre, env_postprocessor=self.env_post
             )
 
-        self.policy = make_policy(cfg=policy_cfg, env_cfg=env_cfg, rename_map={})
+        self.policy = make_policy(cfg=policy_cfg, env_cfg=env_cfg, rename_map=rename_map)
         self.policy.eval()
         self.pre, self.post = make_pre_post_processors(
             policy_cfg=policy_cfg,
@@ -94,29 +120,48 @@ class Sim:
             pretrained_revision=revision,
             preprocessor_overrides={
                 "device_processor": {"device": "cpu"},
-                "rename_observations_processor": {"rename_map": {}},
+                "rename_observations_processor": {"rename_map": rename_map},
             },
         )
         self.fps = env_cfg.fps
 
+    def trial_env(self, seed: int):
+        if self.env is not None:
+            return self.env
+        task_id, layout = libero_case(seed, self.task_ids)
+        env = make_task_env(self.env_cfg, self.run_config.task, task_id)
+        env._build()
+        for sub in env._envs:
+            sub.unwrapped.init_state_id = layout
+        return DelayedActions(env, self.delay) if self.delay else env
+
     def run(self, seed: int, video: Path | None) -> Episode:
+        env = self.trial_env(seed)
         set_seed(seed)
         frames: list[np.ndarray] = []
         render = (lambda env: frames.append(env.call("render")[0])) if video else None
-        with torch.no_grad():
-            out = rollout(
-                env=self.env,
-                policy=self.policy,
-                env_preprocessor=self.env_pre,
-                env_postprocessor=self.env_post,
-                preprocessor=self.pre,
-                postprocessor=self.post,
-                seeds=[seed],
-                render_callback=render,
-            )
+        try:
+            with torch.no_grad():
+                out = rollout(
+                    env=env,
+                    policy=self.policy,
+                    env_preprocessor=self.env_pre,
+                    env_postprocessor=self.env_post,
+                    preprocessor=self.pre,
+                    postprocessor=self.post,
+                    seeds=[seed],
+                    render_callback=render,
+                )
+        finally:
+            if env is not self.env:
+                env.close()
         done = out["done"][0].numpy()
         steps = int(np.argmax(done)) + 1 if done.any() else len(done)
         if video:
             video.parent.mkdir(parents=True, exist_ok=True)
             write_video(video, frames, fps=self.fps)
-        return Episode(rewards=out["reward"][0, :steps].numpy(), actions=out["action"][0, :steps].numpy())
+        return Episode(
+            rewards=out["reward"][0, :steps].numpy(),
+            actions=out["action"][0, :steps].numpy(),
+            success_stage=self.run_config.success_stage,
+        )

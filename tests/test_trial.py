@@ -1,3 +1,5 @@
+import dataclasses
+import importlib.util
 from pathlib import Path
 
 import numpy as np
@@ -7,10 +9,12 @@ from mesh import config
 from mesh.trial import Episode, Outcome
 
 CONFIG = Path(__file__).parent.parent / "configs" / "transfer_cube.yaml"
+LIBERO = Path(__file__).parent.parent / "configs" / "libero_object.yaml"
+needs_libero = pytest.mark.skipif(importlib.util.find_spec("libero") is None, reason="LIBERO runs only on Linux")
 
 
 def episode(stages: list[int]) -> Episode:
-    return Episode(rewards=np.array(stages, dtype=np.float32), actions=np.zeros((len(stages), 14)))
+    return Episode(rewards=np.array(stages, dtype=np.float32), actions=np.zeros((len(stages), 14)), success_stage=4)
 
 
 def test_outcome_follows_highest_stage():
@@ -21,7 +25,7 @@ def test_outcome_follows_highest_stage():
 
 def test_action_hash_changes_with_any_action():
     a = episode([0, 1])
-    b = Episode(rewards=a.rewards, actions=a.actions.copy())
+    b = Episode(rewards=a.rewards, actions=a.actions.copy(), success_stage=4)
     b.actions[1, 3] = 1e-6
     assert a.action_sha256 != b.action_sha256
 
@@ -73,3 +77,38 @@ def test_delayed_actions_apply_each_action_k_steps_late():
     env.reset(seed=1)
     env.step(20)
     assert inner.applied[-1] == 20
+
+
+def test_libero_config_hashes_apart_from_aloha_and_succeeds_at_stage_one():
+    run = config.load(LIBERO)
+    assert run.env == "libero" and run.success_stage == 1
+    aloha = dataclasses.replace(run, env="aloha")
+    assert run.variant_hash("A") != aloha.variant_hash("A")
+
+
+def test_unknown_env_is_refused(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(LIBERO.read_text().replace("env: libero", "env: robocasa"))
+    with pytest.raises(ValueError, match="env must be one of"):
+        config.load(path)
+
+
+def test_seeds_walk_every_task_before_the_next_layout():
+    tasks = list(range(10))
+    cases = [config.libero_case(seed, tasks) for seed in range(500)]
+    assert cases[:3] == [(0, 0), (1, 0), (2, 0)]
+    assert cases[10] == (0, 1) and cases[499] == (9, 49)
+    assert len(set(cases)) == 500
+
+
+@pytest.mark.sim
+@needs_libero
+def test_libero_seed_replays_exactly_within_a_process():
+    from mesh.sim import Sim
+
+    sim = Sim(config.load(LIBERO), "A")
+    first = sim.run(3, video=None)
+    other = sim.run(13, video=None)
+    again = sim.run(3, video=None)
+    assert first.action_sha256 == again.action_sha256
+    assert first.action_sha256 != other.action_sha256

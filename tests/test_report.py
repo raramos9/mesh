@@ -18,7 +18,7 @@ def finish_all(conn, run_id, outcome_for, image=lambda key: "img@sha256:1"):
     while lease := queue.claim(conn, run_id, "w", 60):
         key = lease.key
         stage = 4 if outcome_for(key) else 1
-        episode = Episode(rewards=np.array([0, stage], dtype=np.float32), actions=np.zeros((2, 14)))
+        episode = Episode(rewards=np.array([0, stage], dtype=np.float32), actions=np.zeros((2, 14)), success_stage=4)
         provenance = Provenance("ckpt", "rev", f"cfg-{key.variant}", image(key), "cpu")
         assert queue.finish(conn, TrialRecord.from_episode(key, episode, provenance, 1.0, None), "w")
 

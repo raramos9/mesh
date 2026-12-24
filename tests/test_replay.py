@@ -18,7 +18,7 @@ PUBLISHED = frozenset({"a" * 40})
 
 
 def episode(stage: int, action: float = 0.0) -> Episode:
-    return Episode(rewards=np.array([0, stage], dtype=np.float32), actions=np.full((2, 14), action))
+    return Episode(rewards=np.array([0, stage], dtype=np.float32), actions=np.full((2, 14), action), success_stage=4)
 
 
 def record(ep: Episode, variant: str = "A", config_hash: str | None = None) -> TrialRecord:

@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import threading
 import uuid
@@ -55,7 +56,7 @@ def record_for(key):
 
     from mesh.trial import Episode, Provenance, TrialRecord
 
-    episode = Episode(rewards=np.array([0, 4], dtype=np.float32), actions=np.zeros((2, 14)))
+    episode = Episode(rewards=np.array([0, 4], dtype=np.float32), actions=np.zeros((2, 14)), success_stage=4)
     provenance = Provenance("ckpt", "rev", "cfg", "local", "cpu")
     return TrialRecord.from_episode(key, episode, provenance, 1.0, None)
 
@@ -107,3 +108,10 @@ def test_a_run_can_grow_but_not_change_or_shrink(run_id):
         queue.expand(conn, run_id, run)
     with pytest.raises(ValueError, match="different task"):
         queue.expand(conn, run_id, type(run)(**{**grown.__dict__, "episode_steps": 10}))
+
+
+def test_runs_stored_before_env_existed_load_as_aloha():
+    run = config.load(CONFIG)
+    raw = dataclasses.asdict(run)
+    del raw["env"]
+    assert queue._parse_run(raw) == run

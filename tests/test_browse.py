@@ -42,7 +42,7 @@ def test_server_lists_runs_trials_and_serves_only_recorded_videos(tmp_path):
         if key.seed == 1:
             queue.fail(conn, key, "w", "boom")
             continue
-        episode = Episode(rewards=np.array([0, 4 if key.variant == "A" else 1], dtype=np.float32), actions=np.zeros((2, 14)))
+        episode = Episode(rewards=np.array([0, 4 if key.variant == "A" else 1], dtype=np.float32), actions=np.zeros((2, 14)), success_stage=4)
         kept = str(video) if (key.variant, key.seed) == ("A", 0) else "/etc/passwd"
         record = TrialRecord.from_episode(key, episode, Provenance("c", "r", "h", "img", "cpu"), 1.0, kept)
         assert queue.finish(conn, record, "w")

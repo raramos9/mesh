@@ -7,6 +7,8 @@ from pathlib import Path
 
 import yaml
 
+SUCCESS_STAGE = {"aloha": 4, "libero": 1}
+
 
 @dataclass(frozen=True)
 class Variant:
@@ -24,6 +26,11 @@ class RunConfig:
     seed_start: int
     seed_count: int
     variants: dict[str, Variant]
+    env: str = "aloha"
+
+    @property
+    def success_stage(self) -> int:
+        return SUCCESS_STAGE[self.env]
 
     @property
     def seeds(self) -> range:
@@ -32,13 +39,22 @@ class RunConfig:
     def variant_hash(self, name: str) -> str:
         body = {"task": self.task, "episode_steps": self.episode_steps, **asdict(self.variants[name])}
         del body["name"]
+        if self.env != "aloha":
+            body["env"] = self.env
         if not body["action_delay_steps"]:
             del body["action_delay_steps"]
         return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def libero_case(seed: int, task_ids: list[int]) -> tuple[int, int]:
+    return task_ids[seed % len(task_ids)], seed // len(task_ids)
+
+
 def load(path: Path) -> RunConfig:
     raw = yaml.safe_load(path.read_text())
+    env = str(raw.get("env", "aloha"))
+    if env not in SUCCESS_STAGE:
+        raise ValueError(f"{path}: env must be one of {sorted(SUCCESS_STAGE)}, found {env!r}")
     variants = {
         name: Variant(
             name=name,
@@ -57,4 +73,5 @@ def load(path: Path) -> RunConfig:
         seed_start=int(raw["seeds"]["start"]),
         seed_count=int(raw["seeds"]["count"]),
         variants=variants,
+        env=env,
     )

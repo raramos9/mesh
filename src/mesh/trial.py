@@ -7,9 +7,6 @@ from enum import StrEnum
 
 import numpy as np
 
-SUCCESS_STAGE = 4
-
-
 class Outcome(StrEnum):
     SUCCESS = "success"
     FAILURE = "failure"
@@ -31,6 +28,7 @@ class TrialKey:
 class Episode:
     rewards: np.ndarray
     actions: np.ndarray
+    success_stage: int
 
     @property
     def steps(self) -> int:
@@ -42,7 +40,7 @@ class Episode:
 
     @property
     def outcome(self) -> Outcome:
-        return Outcome.SUCCESS if self.max_stage >= SUCCESS_STAGE else Outcome.FAILURE
+        return Outcome.SUCCESS if self.max_stage >= self.success_stage else Outcome.FAILURE
 
     @property
     def action_sha256(self) -> str:
