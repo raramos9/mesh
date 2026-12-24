@@ -93,6 +93,9 @@ def worker(args: argparse.Namespace) -> None:
         p.start()
     for p in procs:
         p.join()
+    failed = [p.exitcode for p in procs if p.exitcode != 0]
+    if failed:
+        raise SystemExit(f"{len(failed)} of {len(procs)} worker processes failed (exit codes {failed})")
 
 
 def verify(args: argparse.Namespace) -> None:
